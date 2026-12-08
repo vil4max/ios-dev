@@ -1,0 +1,9 @@
+{
+  "name": "ios-dev",
+  "version": "0.11.2",
+  "description": "Spec-driven iOS development for Claude Code: a plan on Opus with discriminating test cases and the owner's approval, tests written first by a separate agent, each task group implemented by a subagent on the model its plan mark names, the ios-verify gate (project checks, lint of the changed files with the project's own configs, build and tests under a watchdog) run by a Stop hook that blocks done on a red gate, an independent Opus reviewer, per-task feedback, and the App Store and TestFlight release steps. Writes only to one output folder outside the project.",
+  "author": {
+    "name": "ios-dev-plugin maintainers"
+  },
+  "license": "MIT"
+}

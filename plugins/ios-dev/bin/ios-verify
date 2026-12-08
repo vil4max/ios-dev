@@ -1,0 +1,2206 @@
+#!/usr/bin/env bash
+# ios-verify: the one gate of the ios-dev plugin.
+#
+#   ios-verify [--all] [--base REF] [--fix] [--ui] [--only-testing ID]...
+#   ios-verify checks | lint | baseline | destination | run-sim | cleanup | result | watch | help
+#
+# Stages, in order, each stops the run at its first failure: preflight, project
+# checks (device family, App Group entitlements), swift-format and swiftlint on
+# the Swift files changed against the merge base (each only with the project's
+# own .swift-format or .swiftlint.yml; the plugin ships no rules), build, unit tests (and UI
+# tests with --ui), each test run followed by its executed-test count from the
+# result bundle (none executed fails), or from the log's summaries when the
+# watchdog ended a hung xcodebuild after every expected run passed (see
+# `tests_passed_in_log`). Every xcodebuild, the -list and
+# -showBuildSettings queries included, runs under a watchdog (see `watch_run`);
+# xcrun simctl calls do not.
+# Exit codes: 0 pass, 1 failure, 2 usage or setup error, 124 timeout.
+# bash 3.2 compatible: this runs on a stock macOS.
+set -o pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "$SELF_DIR/.." && pwd)"
+
+# Load-aware defaults: on a Mac busy with other sessions a healthy xcodebuild is
+# slower and quieter, and fixed limits turned green runs into timeouts on a loaded
+# machine. The default idle limit and caps scale by the 1-minute load average
+# per CPU, never below 1 and at most LOAD_SCALE_MAX. A value set by environment
+# variable is the caller's and is not scaled. A timeout still never exits 0.
+LOAD1=$(sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2 }')
+NCPU=$(sysctl -n hw.ncpu 2>/dev/null)
+LOAD_SCALE_MAX="${IOS_VERIFY_LOAD_SCALE_MAX:-4}"
+LOAD_SCALE=$(awk -v l="${LOAD1:-0}" -v n="${NCPU:-0}" -v m="$LOAD_SCALE_MAX" \
+  'BEGIN { m += 0; if (m < 1) m = 1; s = (n + 0 > 0) ? (l + 0) / n : 1; if (s < 1) s = 1; if (s > m) s = m; printf "%.2f", s }')
+scaled() { awk -v b="$1" -v s="$LOAD_SCALE" 'BEGIN { printf "%d", b * s }'; }
+
+IDLE_SECONDS="${IOS_VERIFY_IDLE_SECONDS:-$(scaled 120)}"
+GRACE_SECONDS="${IOS_VERIFY_GRACE_SECONDS:-20}"
+BUILD_CAP="${IOS_VERIFY_BUILD_CAP_SECONDS:-$(scaled 600)}"
+UNIT_CAP="${IOS_VERIFY_UNIT_CAP_SECONDS:-$(scaled 300)}"
+UI_CAP="${IOS_VERIFY_UI_CAP_SECONDS:-$(scaled 480)}"
+QUERY_CAP="${IOS_VERIFY_QUERY_CAP_SECONDS:-$(scaled 120)}"
+TICK_SECONDS="${IOS_VERIFY_TICK_SECONDS:-1}"
+
+# Result markers xcodebuild prints when it is done: "** BUILD SUCCEEDED **",
+# "** TEST BUILD SUCCEEDED **" (build-for-testing), "** TEST EXECUTE SUCCEEDED **"
+# (test-without-building), "** TEST SUCCEEDED **" (test) and the FAILED forms.
+# Only these final markers end a run early (GRACE seconds after the last output).
+# Suite and framework summaries ("Test Suite 'All tests' passed", "Test run with
+# N tests passed") are printed per bundle or per test-plan configuration, before
+# later bundles have run, so they never end a run early. One exception, for test
+# runs only (`tests_passed_in_log`): when xcodebuild has gone idle and every
+# bundle run the .xctestrun expects printed its passing summaries, the tests are
+# done and xcodebuild is hung on its own teardown (seen as "Test run with N tests
+# ... passed", then no output, no CPU, no final marker and no finished bundle).
+MARK_OK='\*\* [A-Z ]*SUCCEEDED \*\*'
+MARK_FAIL='\*\* [A-Z ]*FAILED \*\*'
+RUNNER_HANG='hung before establishing connection|BootstrappingHang|Test runner never began executing tests'
+LAUNCH_FLAKE='Simulator device failed to launch'
+
+say() { printf '%s\n' "$*"; }
+note() { printf 'ios-verify: %s\n' "$*" >&2; }
+die() {
+  note "$*"
+  exit 2
+}
+
+usage() {
+  cat <<'EOF'
+ios-verify: build, lint and test an iOS app.
+
+  ios-verify                     the full gate; lints the Swift files changed since the merge base
+                                 (gate_command in ios-verify.conf replaces it with the project's own)
+    --all                        lint every Swift file instead
+    --base REF                   branch, tag or commit to take the merge base with (default: the
+                                 first of origin/main, origin/HEAD, origin/master, main, master
+                                 that resolves; an unknown REF is an error)
+    --fix                        run swift-format in place on the files before linting
+    --ui                         also run the UI scheme (ui_scheme in ios-verify.conf)
+    --only-testing ID            focused run: build and run only that test (Target/Class/test);
+                                 repeatable; skips lint and project checks; never a substitute
+                                 for the full gate
+  ios-verify checks              project checks only (device family, App Group entitlements)
+  ios-verify lint [--all] [--base REF] [--fix]
+                                 swift-format and swiftlint only
+  ios-verify baseline            record the SwiftLint violations of every Swift file once
+                                 (repository-relative paths); only new ones fail afterwards
+  ios-verify destination [run]   print the xcodebuild destination of this worktree's own
+                                 test (or run) simulator, creating it when missing
+  ios-verify run-sim [-- ARGS]   build, install and launch the app on the run simulator with
+                                 ARGS, else with run_args from ios-verify.conf
+  ios-verify result [--committed]  exit 0 only when the last full gate passed on exactly the
+                                 current tree (with --committed: and HEAD holds that tree)
+  ios-verify cleanup             delete this worktree's simulators and DerivedData (run it when
+                                 the task ends); every run also deletes those of worktrees that
+                                 no longer exist
+  ios-verify watch [--cap S] [--idle S] [--grace S] [--log FILE] -- COMMAND...
+                                 run any long command under the watchdog
+  ios-verify output-dir          print this worktree's output folder
+
+Configuration: ios-verify.conf in the repository root (key=value lines; see the plugin README).
+Everything ios-verify writes (logs, .xcresult bundles, DerivedData, the SwiftLint cache) goes
+to ~/Developer/ios-dev-output/<repo>-<hash>/verify (IOS_DEV_OUTPUT moves the base); the
+simulator registry to <base>/simulators. Nothing is written in the project. Each test run's executed-test count is
+read from its bundle; a run that executed no test fails. When xcodebuild hangs after every
+expected test run passed, the watchdog ends it at the idle limit and the count is read from
+the log's summaries instead (the bundle was never finished).
+Exit codes: 0 pass, 1 failure, 2 usage or setup error, 124 timeout (idle or cap).
+EOF
+}
+
+# ---------------------------------------------------------------- watchdog
+
+# watch_run CAP IDLE GRACE LOG COMMAND...
+# Runs COMMAND in its own process group with all its output in LOG and ends it
+# by whichever comes first: its own exit; a final result marker followed by GRACE
+# seconds of silence; IDLE seconds without new output and without CPU; CAP
+# seconds. A marker that is followed by more output does not end the run.
+# With WATCH_TESTS=1 (read through bash's dynamic scope) an idle run whose log
+# holds every expected test run, passed (`tests_passed_in_log`), ends as
+# "summary" with status 0 and sets
+# WATCH_TEST_COUNT; it never ends before the idle limit.
+# Sets WATCH_ENDING (exit|marker|summary|idle|cap) and WATCH_SECONDS. Returns the
+# command's status, the status the marker implies, or 124 for idle and cap:
+# a timeout never returns 0.
+watch_run() {
+  local cap=$1 idle=$2 grace=$3 log=$4
+  shift 4
+  local start=$SECONDS size last_size=0 last_change=$SECONDS
+  local marker_seen=0 fail_seen=0 pid status=0 n cpu from fresh
+  : >"$log"
+  set -m
+  "$@" >>"$log" 2>&1 </dev/null &
+  pid=$!
+  set +m
+  WATCH_ENDING="exit"
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$TICK_SECONDS"
+    size=$(wc -c <"$log" | tr -d ' ')
+    if [ "$size" != "$last_size" ]; then
+      # Scan only what was appended since the last tick, from 256 bytes back so a
+      # marker line split between two writes is still seen (a marker line is
+      # shorter). A 100 MB build log is never searched twice.
+      from=$((last_size > 256 ? last_size - 256 : 0))
+      last_size=$size
+      last_change=$SECONDS
+      fresh=$(tail -c "+$((from + 1))" "$log" | grep -E "$MARK_OK|$MARK_FAIL")
+      case "$fresh" in
+        *SUCCEEDED* | *FAILED*) marker_seen=1 ;;
+      esac
+      case "$fresh" in
+        *FAILED*) fail_seen=1 ;;
+      esac
+    fi
+    if [ "$marker_seen" = 1 ] && [ $((SECONDS - last_change)) -ge "$grace" ]; then
+      WATCH_ENDING=marker
+      break
+    fi
+    if [ $((SECONDS - last_change)) -ge "$idle" ]; then
+      cpu=$(ps -axo pgid=,pcpu= | awk -v g="$pid" '$1 == g { s += $2 } END { printf "%d", s + 0 }')
+      if [ "${cpu:-0}" -lt 1 ]; then
+        WATCH_ENDING=idle
+        if [ "${WATCH_TESTS:-0}" = 1 ] && [ "$fail_seen" = 0 ] &&
+          WATCH_TEST_COUNT=$(tests_passed_in_log "$log"); then
+          WATCH_ENDING=summary
+        fi
+        break
+      fi
+    fi
+    if [ $((SECONDS - start)) -ge "$cap" ]; then
+      WATCH_ENDING=cap
+      break
+    fi
+  done
+  if [ "$WATCH_ENDING" = exit ]; then
+    wait "$pid" 2>/dev/null
+    status=$?
+  else
+    # Forget the job first: bash would otherwise print "Terminated" for it.
+    disown "$pid" 2>/dev/null
+    kill -TERM -- "-$pid" 2>/dev/null
+    n=0
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 25 ]; do
+      sleep 0.2
+      n=$((n + 1))
+    done
+    kill -KILL -- "-$pid" 2>/dev/null
+    case "$WATCH_ENDING" in
+      marker) if [ "$fail_seen" = 1 ]; then status=1; else status=0; fi ;;
+      summary) status=0 ;;
+      *) status=124 ;;
+    esac
+  fi
+  WATCH_SECONDS=$((SECONDS - start))
+  return "$status"
+}
+
+# expected_test_runs prints one "CONFIGURATION<TAB>TARGET" line per test bundle run
+# that test-without-building is due to make, read from the one .xctestrun that
+# build-for-testing wrote (format 1: one configuration, a top-level dict per
+# target; format 2: TestConfigurations x TestTargets), narrowed to the targets an
+# --only-testing filter names. Returns 1 when that cannot be known: no file or
+# more than one, nothing readable, or a repetition or iteration setting (its runs
+# cannot be counted).
+expected_test_runs() {
+  local products="$DERIVED/Build/Products" files id targets=""
+  files=$(find "$products" -maxdepth 1 -name '*.xctestrun' 2>/dev/null)
+  [ -n "$files" ] && [ "$(printf '%s\n' "$files" | grep -c .)" -eq 1 ] || return 1
+  for id in ${ONLY_TESTING[@]+"${ONLY_TESTING[@]}"}; do targets="$targets ${id%%/*}"; done
+  plutil -p "$files" 2>/dev/null | LC_ALL=C awk -v only="$targets" '
+    BEGIN { n = split(only, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+    /Repetition|Iterations/ { odd = 1 }
+    # A container opens: push its key ("Name" or an array index).
+    /^ *("[^"]*"|[0-9]+) => [{[]$/ {
+      key = $0
+      sub(/^ */, "", key)
+      sub(/ => [{[]$/, "", key)
+      gsub(/"/, "", key)
+      path[++depth] = key
+      next
+    }
+    /^ *[]}]$/ { if (depth > 0) depth--; next }
+    /^ *"BlueprintName" => "/ {
+      name = $0
+      sub(/^ *"BlueprintName" => "/, "", name)
+      sub(/"$/, "", name)
+      cfg = ""
+      if (depth == 1 && path[1] != "__xctestrun_metadata__") cfg = "1"
+      if (depth == 4 && path[1] == "TestConfigurations" && path[3] == "TestTargets") cfg = path[2]
+      if (cfg == "") { odd = 1; next }
+      if (n > 0 && !(name in want)) next
+      print cfg "\t" name
+      found = 1
+    }
+    END { if (odd || !found) exit 1 }'
+}
+
+# tests_passed_in_log LOG prints the number of tests that passed and returns 0
+# only when the tests are done and passed. Otherwise 1. Done means: every bundle
+# run expected_test_runs lists has its XCTest top-level suite ("All tests" or
+# "Selected tests"), started and passed; a bundle that prints its own suite
+# ("<Target>.xctest") did so once per expected run of that target, and the
+# top-level suites without one match the expected runs of the other targets; each
+# of those host runs has a Swift Testing run that started and printed its passing
+# summary; no failure is reported anywhere; and more than zero tests passed.
+# Patterns are anchored at the start of the line (after the zero-width spaces
+# xcodebuild sometimes puts there), with the exact glyph and wording, so a test
+# name or a test's own output cannot pass for a summary. A log that has the
+# runner-hang or launch-flake text is never done: stage_tests handles those.
+tests_passed_in_log() {
+  local expected
+  # Repetition set by xcodebuild flags never reaches the .xctestrun, so its runs
+  # cannot be counted either.
+  case " ${EXTRA_FLAGS:-} " in
+    *" -test-iterations "* | *" -test-repetition-relaunch-enabled "* | *" -retry-tests-on-failure "* | \
+      *" -run-tests-until-failure "*) return 1 ;;
+  esac
+  expected=$(expected_test_runs) || return 1
+  if grep -Eq "$RUNNER_HANG|$LAUNCH_FLAKE" "$1"; then return 1; fi
+  printf '%s\n' "$expected" | LC_ALL=C awk -F '\t' '
+    function num(s) { sub(/^[^0-9]*/, "", s); return s + 0 }
+    NR == FNR { runs++; due[$2]++; next }
+    {
+      line = $0
+      while (index(line, "\342\200\213") == 1) line = substr(line, 4)
+    }
+    line ~ /^\*\* [A-Z ]*FAILED \*\*/ { bad = 1 }
+    line ~ /^\342\234\230 / { bad = 1 }
+    line ~ /^Test Suite .* failed at / { bad = 1 }
+    line ~ /^Test Case .* failed \(/ { bad = 1 }
+    line ~ /encountered an error|Testing failed|Early unexpected exit|Test crashed with signal|Restarting after unexpected exit/ { bad = 1 }
+    line ~ /^\342\227\207 Test run started\.$/ { st_start++ }
+    line ~ /^\342\234\224 Test run with [0-9]+ tests? (in [0-9]+ suites? )?passed after [0-9.]+ seconds/ {
+      st_pass++
+      sub(/^[^0-9]*/, "", line)
+      count += num(line)
+    }
+    line ~ /^Test Suite .(All|Selected) tests. started at / { xc_start++; named = 0; next }
+    line ~ /^Test Suite .(All|Selected) tests. passed at / {
+      xc_pass++
+      if (!named) anonymous++
+      top = 1
+      next
+    }
+    line ~ /^Test Suite .[^\047]+\.xctest. (started|passed) at / {
+      bundle = line
+      sub(/^Test Suite ./, "", bundle)
+      sub(/\.xctest. .*/, "", bundle)
+      if (line ~ / started at /) started[bundle]++; else { passed[bundle]++; named = 1 }
+      top = 0
+      next
+    }
+    line ~ /^[ \t]*Executed [0-9]+ tests?, with ([0-9]+ tests? skipped and )?[0-9]+ failures? \(/ {
+      sub(/^[ \t]*Executed /, "", line)
+      n = num(line)
+      skipped = 0
+      sub(/^[0-9]+ tests?, with /, "", line)
+      if (line ~ /^[0-9]+ tests? skipped and /) { skipped = num(line); sub(/^[0-9]+ tests? skipped and /, "", line) }
+      if (num(line) > 0) bad = 1
+      if (top) count += n - skipped
+      top = 0
+    }
+    END {
+      if (bad || count <= 0 || runs == 0) exit 1
+      if (xc_start != xc_pass || xc_pass != runs) exit 1
+      if (st_start != st_pass || st_pass != xc_pass) exit 1
+      for (b in started) if (started[b] != passed[b]) exit 1
+      for (b in passed) if (passed[b] != due[b]) exit 1
+      for (t in due) if (!(t in passed)) others += due[t]
+      if (anonymous != others) exit 1
+      print count
+    }' /dev/stdin "$1"
+}
+
+describe_ending() {
+  case "$WATCH_ENDING" in
+    exit) printf 'the process exited' ;;
+    marker) printf 'ended by its result marker (the process did not exit by itself)' ;;
+    summary)
+      printf 'xcodebuild hung after the passing summaries of every test run: no output, no CPU and no final marker for %ss' \
+        "$IDLE_SECONDS"
+      ;;
+    idle)
+      printf 'killed: no output and no CPU for %ss (load %s on %s CPUs; the defaults already scale with load, IOS_VERIFY_IDLE_SECONDS overrides)' \
+        "$IDLE_SECONDS" "${LOAD1:-unknown}" "${NCPU:-?}"
+      ;;
+    cap) printf 'killed: time cap reached' ;;
+  esac
+}
+
+say_watchdog() {
+  say "  watchdog: idle ${IDLE_SECONDS}s, build cap ${BUILD_CAP}s, unit cap ${UNIT_CAP}s (load ${LOAD1:-unknown} on ${NCPU:-?} CPUs, scale x${LOAD_SCALE})"
+}
+
+cmd_watch() {
+  local cap=$UNIT_CAP idle=$IDLE_SECONDS grace=$GRACE_SECONDS log="" status
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cap) cap=${2:?--cap needs seconds}; shift 2 ;;
+      --idle) idle=${2:?--idle needs seconds}; shift 2 ;;
+      --grace) grace=${2:?--grace needs seconds}; shift 2 ;;
+      --log) log=${2:?--log needs a file}; shift 2 ;;
+      --) shift; break ;;
+      *) die "watch: unknown option $1" ;;
+    esac
+  done
+  [ $# -gt 0 ] || die "watch: no command after --"
+  if [ -z "$log" ]; then
+    mkdir -p "$VDIR"
+    log="$VDIR/watch.log"
+  fi
+  IDLE_SECONDS=$idle
+  watch_run "$cap" "$idle" "$grace" "$log" "$@"
+  status=$?
+  say "watch: $(describe_ending) after ${WATCH_SECONDS}s, status $status, ending=$WATCH_ENDING"
+  if [ "$WATCH_ENDING" = idle ] || [ "$WATCH_ENDING" = cap ]; then
+    tail -n 20 "$log"
+  fi
+  return "$status"
+}
+
+# ------------------------------------------------------------- configuration
+
+CONF=""
+conf_get() {
+  local key=$1 default=${2-} value=""
+  if [ -f "$CONF" ]; then
+    value=$(awk -F= -v k="$key" '
+      $1 ~ "^[ \t]*" k "[ \t]*$" {
+        sub(/^[^=]*=/, "")
+        gsub(/^[ \t]+|[ \t]+$/, "")
+        # Outer quotes go only when they wrap the whole value: a gate_command that
+        # ends in a quoted argument keeps its quotes.
+        if ($0 ~ /^"[^"]*"$/) $0 = substr($0, 2, length($0) - 2)
+        print
+        exit
+      }' "$CONF")
+  fi
+  if [ -n "$value" ]; then printf '%s' "$value"; else printf '%s' "$default"; fi
+}
+
+init_root() {
+  local name phys
+  ROOT="${IOS_VERIFY_ROOT:-}"
+  if [ -z "$ROOT" ]; then ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"; fi
+  # Absolute: the registry records it, and another session tests it from elsewhere.
+  if [ -d "$ROOT" ]; then ROOT=$(cd "$ROOT" && pwd); fi
+  CONF="$ROOT/ios-verify.conf"
+  name=$(basename "$ROOT")
+  # The key hashes the physical path: the lint hook keeps the logical ROOT (SwiftLint
+  # needs it), and a symlinked path must still map to the gate's output folder.
+  phys=$(cd "$ROOT" 2>/dev/null && pwd -P) || phys=$ROOT
+  WT_KEY="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')-$(printf '%s' "$phys" | cksum | cut -d' ' -f1)"
+  OUT_DIR="$OUT_BASE/$WT_KEY"
+  VDIR="$OUT_DIR/verify"
+  WT_ENTRY="$OUT_BASE/simulators/$WT_KEY"
+  DERIVED="$VDIR/DerivedData"
+}
+
+# ------------------------------------------------------- per-worktree state
+
+# Rule: the plugin writes only under one output folder, OUT_BASE/KEY, never in the
+# project tree, its .git folder, ~/Library/Caches or TMPDIR.
+# Reason: the owner's work project must stay clean, and every file the plugin
+# leaves on the Mac must be in one place he can see and delete (owner, 2026-12-05).
+# Accepted cost: a project's logs are not next to it; `ios-verify output-dir`
+# prints where they are.
+# KEY is the worktree's folder name and a checksum of its path. Logs, results,
+# DerivedData and the SwiftLint cache go to OUT_BASE/KEY/verify. Every simulator
+# ios-verify creates or adopts is listed in OUT_BASE/simulators/KEY (files `root`
+# and `devices`), so it can be deleted when its worktree is gone (orphan devices
+# otherwise pile up).
+OUT_BASE="${IOS_DEV_OUTPUT:-$HOME/Developer/ios-dev-output}"
+
+# register_root records this worktree, so its DerivedData goes with it even when
+# no device is registered (a pinned IOS_VERIFY_DESTINATION).
+register_root() {
+  mkdir -p "$WT_ENTRY" || return 0
+  printf '%s\n' "$ROOT" >"$WT_ENTRY/root"
+  touch "$WT_ENTRY/devices"
+}
+
+register_device() {
+  register_root
+  grep -qxF "$1" "$WT_ENTRY/devices" || printf '%s\n' "$1" >>"$WT_ENTRY/devices"
+}
+
+# device_kept UDID: another live worktree lists it, or it is the pinned device.
+device_kept() {
+  local other
+  [ "$1" = "$(udid_of_destination "${IOS_VERIFY_DESTINATION:-}")" ] && return 0
+  for other in "$OUT_BASE"/simulators/*; do
+    [ "$other" != "$ENTRY_BEING_REMOVED" ] && [ -f "$other/devices" ] || continue
+    [ -d "$(cat "$other/root" 2>/dev/null)" ] || continue
+    grep -qxF "$1" "$other/devices" && return 0
+  done
+  return 1
+}
+
+# remove_entry ENTRY [keep-logs]: deletes the entry's devices, its verify folder (logs
+# and DerivedData; with keep-logs only the build output in it) and the entry. The worktree's specs and run record stay: they are
+# the history of its work.
+remove_entry() {
+  local entry=$1 udid key ENTRY_BEING_REMOVED=$1
+  key=$(basename "$entry")
+  while IFS= read -r udid; do
+    [ -n "$udid" ] || continue
+    if device_kept "$udid"; then
+      note "kept simulator $udid: it is pinned or another worktree uses it"
+      continue
+    fi
+    xcrun simctl shutdown "$udid" >/dev/null 2>&1
+    if xcrun simctl delete "$udid" >/dev/null 2>&1; then note "deleted simulator $udid"; fi
+  done <"$entry/devices"
+  if [ "${2-}" = keep-logs ]; then remove_build_output; else rm -rf "${OUT_BASE:?}/${key:?}/verify"; fi
+  rm -rf "$entry"
+}
+
+# Rule: cleanup deletes DerivedData and result bundles, never the rest of verify/.
+# Reason: the red logs, authored-test snapshots and baseline log are the evidence of
+# the run, and cleanup runs right after it (Q-91). Accepted cost: the text logs stay
+# after the worktree is gone.
+remove_build_output() {
+  rm -rf "${DERIVED:?}" "${VDIR:?}"/*.xcresult
+}
+
+# prune_state: removes the devices and DerivedData of every registered worktree
+# whose folder no longer exists, and this worktree's DerivedData from before 0.6.0.
+prune_state() {
+  local entry root
+  if [ -d "$ROOT/build/verify/DerivedData" ]; then
+    rm -rf "$ROOT/build/verify/DerivedData"
+    note "removed build/verify/DerivedData: DerivedData now lives in $DERIVED"
+  fi
+  for entry in "$OUT_BASE"/simulators/*; do
+    [ -f "$entry/root" ] || continue
+    root=$(cat "$entry/root")
+    [ -n "$root" ] && [ ! -d "$root" ] || continue
+    note "removing the simulators and DerivedData of the deleted worktree $root"
+    remove_entry "$entry"
+  done
+}
+
+# --------------------------------------------------------------- gate result
+
+# Rule: a full gate's result counts only for the tree it ran on (issue #28).
+# Reason: an edit after the gate, a reset --soft or a branch switch would otherwise
+# reuse a green result for code that never ran. Accepted cost: two `git add -A` into
+# a temporary index per full gate.
+RESULT_START=""
+COMMITTED=0
+
+# tree_fingerprint [head]: the git tree of the working tree (or of HEAD), without
+# specs/ and build/verify/ (where plans and logs lived before 0.11.0); empty outside git, or
+# when git cannot add the tree (then HEAD's tree would pass for any edit). The
+# pathspecs are relative to ROOT: with IOS_VERIFY_ROOT a subfolder, edits outside it
+# are not part of the fingerprint.
+#
+# Rule: exclude only the paths git does not already ignore. Reason: `git add -A` exits 1
+# when an explicit exclude pathspec names an ignored path (a repository that ignores
+# /build/), and the fingerprint would then be empty after every gate. Accepted cost: one
+# `git check-ignore` per path per fingerprint.
+tree_fingerprint() {
+  local index path
+  local excludes=()
+  git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || return 0
+  for path in specs build/verify; do
+    git -C "$ROOT" check-ignore -q -- "$path" 2>/dev/null || excludes+=(":(exclude)$path")
+  done
+  mkdir -p "$VDIR/tmp" || return 0
+  index=$(mktemp "$VDIR/tmp/index.XXXXXX") || return 0
+  rm -f "$index"
+  (
+    export GIT_INDEX_FILE="$index"
+    git -C "$ROOT" read-tree HEAD 2>/dev/null || git -C "$ROOT" read-tree --empty
+    if [ "${1-}" != head ]; then
+      git -C "$ROOT" add -A -- . ${excludes[@]+"${excludes[@]}"} >/dev/null 2>&1 || exit 1
+    fi
+    git -C "$ROOT" rm -r -q --cached --ignore-unmatch -- specs build/verify >/dev/null 2>&1 || exit 1
+    git -C "$ROOT" write-tree 2>/dev/null
+  )
+  rm -f "$index"
+}
+
+# arm_result: a full gate (never a focused run) records its ending in
+# <output>/verify/result. A --fix gate rewrites files on purpose, so it binds to its end
+# tree; any other gate whose tree changed while it ran is recorded as not bound.
+arm_result() {
+  [ "${#ONLY_TESTING[@]}" -eq 0 ] || return 0
+  if [ "$FIX" = 1 ]; then RESULT_START=end; else RESULT_START=$(tree_fingerprint); fi
+  trap 'record_result $?' EXIT
+  # A killed gate must never record the status of its last finished command (0).
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+record_result() {
+  local status=$1 end tree
+  end=$(tree_fingerprint)
+  if [ -z "$end" ]; then
+    tree=none
+  elif [ "$RESULT_START" != end ] && [ "$RESULT_START" != "$end" ]; then
+    tree=changed-during-run
+  else
+    tree=$end
+  fi
+  mkdir -p "$VDIR" && printf 'status=%s\ntree=%s\nfinished=%s\n' "$status" "$tree" "$(date +%s)" >"$VDIR/result"
+}
+
+cmd_result() {
+  local status tree now
+  if [ ! -f "$VDIR/result" ]; then
+    say "result: no full gate result in $VDIR; run ios-verify"
+    return 1
+  fi
+  status=$(sed -n 's/^status=//p' "$VDIR/result")
+  tree=$(sed -n 's/^tree=//p' "$VDIR/result")
+  if [ "$status" != 0 ]; then
+    say "result: the last full gate failed (status $status)"
+    return 1
+  fi
+  case "$tree" in
+    none) say "result: cannot bind: not a git repository, or git could not read the tree"; return 1 ;;
+    changed-during-run) say "result: stale: the tree changed while the gate ran; rerun ios-verify"; return 1 ;;
+    *) ;;
+  esac
+  now=$(tree_fingerprint)
+  if [ -z "$now" ]; then
+    say "result: cannot bind: git could not read the current tree"
+    return 1
+  fi
+  if [ "$now" != "$tree" ]; then
+    say "result: stale: the tree changed since the gate passed; rerun ios-verify"
+    return 1
+  fi
+  if [ "$COMMITTED" = 1 ] && [ "$(tree_fingerprint head)" != "$tree" ]; then
+    say "result: HEAD does not hold the gated tree (uncommitted changes, or a reset); commit it or rerun"
+    return 1
+  fi
+  if [ "$COMMITTED" = 1 ]; then say "result: pass, bound to the current tree and HEAD"; else say "result: pass, bound to the current tree"; fi
+}
+
+cmd_cleanup() {
+  prune_state
+  if [ -d "$WT_ENTRY" ]; then
+    remove_entry "$WT_ENTRY" keep-logs
+    say "cleanup: removed this worktree's simulators and DerivedData"
+  elif [ -d "$DERIVED" ]; then
+    remove_build_output
+    say "cleanup: removed this worktree's DerivedData"
+  else
+    say "cleanup: nothing to remove"
+  fi
+}
+
+# xcb_query OUT ERR ARGS...: a short xcodebuild query (-list, -showBuildSettings)
+# under the watchdog, its stdout in OUT and its stderr in ERR. A query that hangs
+# (QUERY_CAP seconds, or idle) ends the whole run with exit 124, like a build.
+xcb_query() {
+  local out=$1 err=$2 status
+  # A query ends in seconds: a one-second watchdog tick would add up to a second
+  # to each one. watch_run reads this through bash's dynamic scope.
+  local TICK_SECONDS="${IOS_VERIFY_QUERY_TICK_SECONDS:-0.2}"
+  shift 2
+  mkdir -p "$VDIR"
+  : >"$err"
+  watch_run "$QUERY_CAP" "$IDLE_SECONDS" "$GRACE_SECONDS" "$out" \
+    "$BASH" -c 'exec "$@" 2>>"$0"' "$err" xcodebuild "$@"
+  status=$?
+  if [ "$status" -eq 124 ]; then
+    # stderr: a caller may be collecting this function's stdout in a file.
+    note "TIMEOUT in xcodebuild $* ($(describe_ending) after ${WATCH_SECONDS}s)"
+    exit 124
+  fi
+  return "$status"
+}
+
+# Sets XB_CONTAINER (the -project/-workspace arguments), CONTAINER_KIND,
+# SCHEME and EXTRA_FLAGS.
+resolve_project() {
+  local workspace project found count list
+  workspace=$(conf_get workspace)
+  project=$(conf_get project)
+  XB_CONTAINER=()
+  if [ -n "$workspace" ]; then
+    [ -e "$ROOT/$workspace" ] || die "workspace '$workspace' from ios-verify.conf not found"
+    XB_CONTAINER=(-workspace "$ROOT/$workspace")
+    CONTAINER_KIND=workspace
+  elif [ -n "$project" ]; then
+    [ -e "$ROOT/$project" ] || die "project '$project' from ios-verify.conf not found"
+    XB_CONTAINER=(-project "$ROOT/$project")
+    CONTAINER_KIND=project
+  else
+    found=$(find "$ROOT" -maxdepth 1 -name '*.xcworkspace')
+    count=$(printf '%s' "$found" | grep -c .)
+    if [ "$count" -eq 1 ]; then
+      XB_CONTAINER=(-workspace "$found")
+      CONTAINER_KIND=workspace
+    elif [ "$count" -eq 0 ]; then
+      found=$(find "$ROOT" -maxdepth 1 -name '*.xcodeproj')
+      count=$(printf '%s' "$found" | grep -c .)
+      if [ "$count" -eq 1 ]; then
+        XB_CONTAINER=(-project "$found")
+        CONTAINER_KIND=project
+      fi
+    fi
+    if [ "${#XB_CONTAINER[@]}" -eq 0 ]; then
+      die "cannot pick one .xcworkspace or .xcodeproj in $ROOT; set workspace= or project= in ios-verify.conf"
+    fi
+  fi
+  SCHEME=$(conf_get scheme)
+  if [ -z "$SCHEME" ]; then
+    xcb_query "$VDIR/list.txt" "$VDIR/list.err" "${XB_CONTAINER[@]}" -list
+    list=$(awk '/Schemes:/ { on = 1; next } on && NF { gsub(/^[ \t]+/, ""); print }' "$VDIR/list.txt")
+    count=$(printf '%s' "$list" | grep -c .)
+    [ "$count" -eq 1 ] || die "set scheme= in ios-verify.conf (found $count schemes)"
+    SCHEME=$list
+  fi
+  EXTRA_FLAGS=$(conf_get xcodebuild_flags)
+}
+
+# ------------------------------------------------------------------ helpers
+
+STAGE_NAME=""
+STAGE_START=0
+stage_begin() {
+  STAGE_NAME=$1
+  STAGE_START=$SECONDS
+  mkdir -p "$VDIR"
+}
+stage_ok() {
+  printf '  %-10s ok (%ss)%s\n' "$STAGE_NAME" $((SECONDS - STAGE_START)) "${1:+  $1}"
+  printf '%s ok %ss\n' "$STAGE_NAME" $((SECONDS - STAGE_START)) >>"$VDIR/summary.txt"
+}
+stage_fail() {
+  printf '  %-10s FAILED (%ss)\n' "$STAGE_NAME" $((SECONDS - STAGE_START))
+  printf '%s FAILED %ss\n' "$STAGE_NAME" $((SECONDS - STAGE_START)) >>"$VDIR/summary.txt"
+}
+
+# fail_gate STATUS: the run ends here, with one line saying where.
+fail_gate() {
+  say "ios-verify: FAIL at $STAGE_NAME after ${SECONDS}s"
+  exit "${1:-1}"
+}
+
+# show_problems LOG: the lines a repair needs, not the whole log.
+show_problems() {
+  local log=$1 shown failing
+  shown=$(grep -E ' error: |: error:|Test [Cc]ase .* failed|✘ |recorded an issue|Testing failed|fatal error' "$log" | head -n 25)
+  failing=$(awk '/^Failing tests:/ { on = 1; next } on && NF { print; next } on { exit }' "$log" | head -n 25)
+  if [ -n "$shown" ] || [ -n "$failing" ]; then
+    printf '%s\n' "$shown" | grep . | cut -c1-300 | sed 's/^/    /'
+    if [ -n "$failing" ]; then
+      say "    failing tests:"
+      printf '%s\n' "$failing" | sed 's/^[[:space:]]*/      /'
+    fi
+  else
+    tail -n 20 "$log" | cut -c1-200 | sed 's/^/    /'
+  fi
+  say "    log: $log"
+}
+
+need_tool() {
+  command -v "$1" >/dev/null 2>&1 || { note "preflight: '$1' not found. $2"; return 1; }
+}
+
+# ---------------------------------------------------------------- preflight
+
+SWIFT_FORMAT=""
+stage_preflight() {
+  local missing=0
+  stage_begin preflight
+  need_tool git "Install the Xcode command line tools." || missing=1
+  if [ "$NEEDS_XCODE" = 1 ]; then
+    need_tool xcodebuild "Install Xcode." || missing=1
+    need_tool plutil "It ships with macOS." || missing=1
+  fi
+  # Each linter is needed only when a lint stage runs and the project has its config.
+  if [ "$NEEDS_LINT" = 1 ] && [ -f "$ROOT/.swiftlint.yml" ]; then
+    need_tool swiftlint "Install it with: brew install swiftlint" || missing=1
+  fi
+  if [ "$NEEDS_LINT" = 1 ] && [ -f "$ROOT/.swift-format" ]; then
+    SWIFT_FORMAT="${IOS_VERIFY_SWIFT_FORMAT:-}"
+    if [ -z "$SWIFT_FORMAT" ]; then
+      SWIFT_FORMAT=$(xcrun --find swift-format 2>/dev/null || command -v swift-format)
+    fi
+    if [ ! -x "$SWIFT_FORMAT" ]; then
+      note "preflight: swift-format not found (it ships with Xcode)"
+      missing=1
+    fi
+  fi
+  if [ "$missing" -ne 0 ]; then
+    stage_fail
+    fail_gate 2
+  fi
+  stage_ok
+  if [ "$NEEDS_LINT" = 1 ] && [ -f "$ROOT/.swiftlint.yml" ]; then check_swiftlint_version; fi
+}
+
+# A project may pin SwiftLint in .swiftlint-version: the baseline matches violations
+# by their text, which can change between versions. A different version warns.
+# Only the first field is the version: a project may follow it with the release
+# archive's checksum ("0.65.1 <sha256>") for its CI.
+check_swiftlint_version() {
+  local wanted actual
+  [ -f "$ROOT/.swiftlint-version" ] || return 0
+  read -r wanted _ <"$ROOT/.swiftlint-version"
+  read -r actual _ < <(swiftlint version 2>/dev/null)
+  if [ -n "$wanted" ] && [ "$wanted" != "$actual" ]; then
+    note "warning: .swiftlint-version asks for $wanted, swiftlint is ${actual:-unknown}; lint results and the baseline may differ"
+  fi
+}
+
+# plugin_stamp: the plugin's version, and its git state when it runs from its own
+# repository checkout (an in-place install), so a run names what it ran.
+plugin_stamp() {
+  local version top repo
+  version=$(plutil -extract version raw -o - "$PLUGIN_ROOT/.claude-plugin/plugin.json" 2>/dev/null)
+  top=$(git -C "$PLUGIN_ROOT" rev-parse --show-toplevel 2>/dev/null)
+  repo=$(cd "$PLUGIN_ROOT/../.." && pwd -P)
+  if [ -n "$top" ] && [ "$(cd "$top" && pwd -P)" = "$repo" ]; then
+    printf '%s (%s)' "${version:-unknown}" "$(git -C "$top" describe --tags --dirty --always 2>/dev/null || echo unknown)"
+  else
+    printf '%s' "${version:-unknown}"
+  fi
+}
+
+# ----------------------------------------------------------- project checks
+
+# BUILD_SETTINGS_TSV, one line per target and configuration:
+# target|product type|sdkroot|device family|entitlements|bundle id|srcroot|configuration|product name|supported platforms
+parse_build_settings() {
+  BUILD_SETTINGS_TSV=$(awk '
+    function flush() {
+      if (target != "") {
+        print target "|" ptype "|" sdk "|" family "|" ent "|" bundle "|" srcroot "|" config "|" product "|" platforms
+      }
+      target = ""; ptype = ""; sdk = ""; family = ""; ent = ""; bundle = ""; srcroot = ""
+      config = ""; product = ""; platforms = ""
+    }
+    /^Build settings for action / {
+      flush()
+      target = $0
+      sub(/.* and target /, "", target)
+      sub(/:$/, "", target)
+      next
+    }
+    /^    [A-Za-z_0-9]+ = / {
+      key = $1
+      value = $0
+      sub(/^    [A-Za-z_0-9]+ = /, "", value)
+      if (key == "PRODUCT_TYPE") ptype = value
+      else if (key == "SDKROOT") sdk = value
+      else if (key == "TARGETED_DEVICE_FAMILY") family = value
+      else if (key == "CODE_SIGN_ENTITLEMENTS") ent = value
+      else if (key == "PRODUCT_BUNDLE_IDENTIFIER") bundle = value
+      else if (key == "SRCROOT") srcroot = value
+      else if (key == "CONFIGURATION") config = value
+      else if (key == "FULL_PRODUCT_NAME") product = value
+      else if (key == "SUPPORTED_PLATFORMS") platforms = value
+    }
+    END { flush() }' "$VDIR/build-settings.txt" | sort -u)
+}
+
+# The build configurations of the container's projects. A workspace's own -list
+# prints none, so its member projects (contents.xcworkspacedata) are listed instead.
+list_configurations() {
+  local data dir location
+  if [ "$CONTAINER_KIND" = project ]; then
+    xcb_query "$VDIR/list.txt" "$VDIR/list.err" "${XB_CONTAINER[@]}" -list
+    cat "$VDIR/list.txt"
+    return 0
+  fi
+  data="${XB_CONTAINER[1]}/contents.xcworkspacedata"
+  dir=$(dirname "${XB_CONTAINER[1]}")
+  [ -f "$data" ] || return 0
+  while IFS= read -r location; do
+    if [ -d "$dir/$location" ]; then
+      xcb_query "$VDIR/list.txt" "$VDIR/list.err" -project "$dir/$location" -list
+      cat "$VDIR/list.txt"
+    fi
+  done <<EOF
+$(sed -nE 's/.*location = "[a-z]+:([^"]*\.xcodeproj)".*/\1/p' "$data")
+EOF
+}
+
+# Every build configuration the projects define, custom ones included, not only
+# Debug: a Release-only entitlements file is what ships.
+load_build_settings() {
+  local configs config one="$VDIR/build-settings.one" one_err="$VDIR/build-settings.one.err"
+  mkdir -p "$VDIR"
+  # Not in a pipe or $(...): a hung query must be able to end the whole run.
+  list_configurations >"$VDIR/configurations.txt"
+  configs=$(awk '/Build Configurations:/ { on = 1; next } on && NF { gsub(/^[ \t]+/, ""); print; next } on { on = 0 }' \
+    "$VDIR/configurations.txt" | sort -u)
+  if [ -z "$configs" ]; then configs=$(printf 'Debug\nRelease'); fi
+  : >"$VDIR/build-settings.txt"
+  : >"$VDIR/build-settings.err"
+  while IFS= read -r config; do
+    if [ "$CONTAINER_KIND" = project ]; then
+      xcb_query "$one" "$one_err" "${XB_CONTAINER[@]}" -alltargets -configuration "$config" -showBuildSettings
+    else
+      xcb_query "$one" "$one_err" "${XB_CONTAINER[@]}" -scheme "$SCHEME" -configuration "$config" -showBuildSettings
+    fi || { cat "$one_err" >>"$VDIR/build-settings.err"; return 1; }
+    cat "$one" >>"$VDIR/build-settings.txt"
+    cat "$one_err" >>"$VDIR/build-settings.err"
+  done <<EOF
+$configs
+EOF
+  parse_build_settings
+  BUILD_SETTINGS_LOADED=1
+}
+
+# ios_app_target PRODUCT_TYPE SDKROOT SUPPORTED_PLATFORMS: an iOS app, app clip or
+# app extension (not a test bundle, framework or watch app). A multiplatform
+# target has SDKROOT = auto; it builds for iOS when its platforms include iphoneos.
+ios_app_target() {
+  case "$1" in
+    *watchapp*) return 1 ;;
+    *product-type.application* | *product-type.app-extension* | *extensionkit-extension) ;;
+    *) return 1 ;;
+  esac
+  case "$2" in
+    *iPhoneOS* | *iphoneos*) return 0 ;;
+    auto)
+      case " $3 " in
+        *" iphoneos "*) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+check_device_family() {
+  local expected target ptype sdk family config problems=0
+  expected=$(conf_get device_family 1)
+  if [ "$expected" = any ]; then
+    note "device family check disabled by device_family=any"
+    return 0
+  fi
+  while IFS="|" read -r target ptype sdk family _ _ _ config _ platforms; do
+    [ -n "$target" ] || continue
+    ios_app_target "$ptype" "$sdk" "$platforms" || continue
+    family=$(printf '%s' "$family" | tr -d '" ')
+    if [ "$family" != "$expected" ]; then
+      say "    target $target ($config): TARGETED_DEVICE_FAMILY is '${family:-unset}', expected '$expected'"
+      problems=$((problems + 1))
+    fi
+  done <<EOF
+$BUILD_SETTINGS_TSV
+EOF
+  [ "$problems" -eq 0 ]
+}
+
+# app_group_status FILE: 0 when FILE declares a non-empty App Group array, 3 when
+# the key is absent, 4 when it is declared but empty or has an empty entry.
+app_group_status() {
+  local out inner
+  out=$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.application-groups' "$1" 2>/dev/null) || return 3
+  inner=$(printf '%s\n' "$out" | sed -e '1d' -e '$d')
+  if [ -z "$(printf '%s' "$inner" | tr -d '[:space:]')" ]; then return 4; fi
+  if printf '%s\n' "$inner" | grep -Eq '^[[:space:]]*$'; then return 4; fi
+  return 0
+}
+
+# Per target and per build configuration: a referenced entitlements file exists
+# and an App Group array it declares is not empty. require_app_group=true in
+# ios-verify.conf also demands that every app and extension declares one.
+check_entitlements() {
+  local target ptype sdk ent srcroot config path status problems=0 required
+  if [ "$(conf_get check_entitlements true)" = false ]; then
+    note "entitlement check disabled by check_entitlements=false"
+    return 0
+  fi
+  required=$(conf_get require_app_group false)
+  while IFS="|" read -r target ptype sdk _ ent _ srcroot config _ platforms; do
+    [ -n "$target" ] || continue
+    if [ -z "$ent" ]; then
+      if [ "$required" = true ] && ios_app_target "$ptype" "$sdk" "$platforms"; then
+        say "    target $target ($config): no entitlements file, so no App Group (require_app_group=true)"
+        problems=$((problems + 1))
+      fi
+      continue
+    fi
+    case "$ent" in
+      /*) path=$ent ;;
+      *) path="${srcroot:-$ROOT}/$ent" ;;
+    esac
+    if [ ! -f "$path" ]; then
+      say "    target $target ($config): entitlements file '$ent' does not exist"
+      problems=$((problems + 1))
+      continue
+    fi
+    app_group_status "$path"
+    status=$?
+    if [ "$status" -eq 4 ]; then
+      say "    target $target ($config): the App Group entitlement in '$ent' is declared but empty"
+      problems=$((problems + 1))
+    elif [ "$status" -eq 3 ] && [ "$required" = true ] && ios_app_target "$ptype" "$sdk" "$platforms"; then
+      say "    target $target ($config): '$ent' declares no App Group (require_app_group=true)"
+      problems=$((problems + 1))
+    fi
+  done <<EOF
+$BUILD_SETTINGS_TSV
+EOF
+  [ "$problems" -eq 0 ]
+}
+
+# ------------------------------------------------- App Intents localization
+
+# JXA (osascript -l JavaScript ships with macOS) reads the JSON String Catalogs
+# and the projects' property lists; bash 3.2 cannot. Modes:
+#   locales CATALOG...    the app's locales: each catalog's source language and
+#                         every language it has a localization for
+#   keys CATALOG          the catalog's keys, one per line
+#   missing CATALOG LOC...  "KEY<TAB>LOC" for each key with no translated LOC
+#                         (the catalog's source language always counts)
+LOCALIZATION_JS='
+function read(path) {
+  var text = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+  return text.isNil() ? null : JSON.parse(text.js);
+}
+function translated(unit) {
+  if (!unit) return false;
+  if (unit.stringUnit) return unit.stringUnit.state === "translated";
+  if (unit.stringSet) return unit.stringSet.state === "translated" && (unit.stringSet.values || []).length > 0;
+  if (unit.variations) {
+    var groups = Object.keys(unit.variations);
+    return groups.length > 0 && groups.every(function (g) {
+      var cases = unit.variations[g];
+      return Object.keys(cases).every(function (c) { return translated(cases[c]); });
+    });
+  }
+  return false;
+}
+function run(argv) {
+  var mode = argv[0], out = [];
+  if (mode === "locales") {
+    var seen = {};
+    var add = function (l) { if (l && !seen[l]) { seen[l] = 1; out.push(l); } };
+    argv.slice(1).forEach(function (path) {
+      var cat = read(path);
+      if (!cat) return;
+      add(cat.sourceLanguage);
+      var strings = cat.strings || {};
+      Object.keys(strings).forEach(function (key) {
+        Object.keys((strings[key] && strings[key].localizations) || {}).forEach(add);
+      });
+    });
+  } else {
+    var cat = read(argv[1]);
+    if (!cat) return "";
+    var strings = cat.strings || {};
+    Object.keys(strings).forEach(function (key) {
+      if (mode === "keys") { out.push(key); return; }
+      var locs = (strings[key] && strings[key].localizations) || {};
+      argv.slice(2).forEach(function (loc) {
+        if (loc !== cat.sourceLanguage && !translated(locs[loc])) out.push(key + "\t" + loc);
+      });
+    });
+  }
+  return out.join("\n");
+}'
+
+localization_js() { osascript -l JavaScript -e "$LOCALIZATION_JS" "$@" 2>/dev/null; }
+
+# shortcut_phrases FILE: "LINE<TAB>PHRASE" for each string in a `phrases: [...]`
+# list, with \(.name) and \(\.$name) written as the catalog writes them, ${name}.
+shortcut_phrases() {
+  awk '
+    # emit P: the phrase with each \(.name) or \(\.$name) as ${name}.
+    function emit(p,   out, name) {
+      out = ""
+      while (match(p, /\\\(\\?\.\$?[A-Za-z_][A-Za-z0-9_]*\)/)) {
+        name = substr(p, RSTART, RLENGTH)
+        sub(/^\\\(\\?\.\$?/, "", name)
+        sub(/\)$/, "", name)
+        out = out substr(p, 1, RSTART - 1) "${" name "}"
+        p = substr(p, RSTART + RLENGTH)
+      }
+      print NR "\t" out p
+    }
+    {
+      line = $0
+      if (!open) {
+        k = index(line, "phrases:")
+        if (k == 0) next
+        line = substr(line, k + 8)
+        b = index(line, "[")
+        if (b == 0) next
+        line = substr(line, b + 1)
+        open = 1
+      }
+      # Only the strings inside the brackets, up to the closing one.
+      text = ""; instr = 0; n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (instr) {
+          if (c == "\\") { text = text c substr(line, i + 1, 1); i++; continue }
+          if (c == "\"") { emit(text); text = ""; instr = 0; continue }
+          text = text c
+          continue
+        }
+        if (c == "\"") { instr = 1; continue }
+        if (c == "]") { open = 0; break }
+      }
+    }' "$1"
+}
+
+# intent_titles FILE: "LINE<TAB>KEY" for each `static let|var title:
+# LocalizedStringResource = "KEY"` (or LocalizedStringResource("KEY")) without a table.
+intent_titles() {
+  awk '
+    /static[ \t]+(let|var)[ \t]+title[ \t]*:[ \t]*LocalizedStringResource/ && !/table:/ {
+      line = $0
+      sub(/.*LocalizedStringResource[ \t]*(=[ \t]*|\([ \t]*)/, "", line)
+      sub(/^=[ \t]*LocalizedStringResource\(/, "", line)
+      if (match(line, /^"([^"\\]|\\.)*"/)) print NR "\t" substr(line, 2, RLENGTH - 2)
+    }' "$1"
+}
+
+# find_in_root DIR FIND-ARGS...: repository-relative paths under DIR (relative to
+# the root too), filtered like the lint's files. Relative, because the filter drops
+# any path through a `.claude/` folder, and a Claude worktree lives in one.
+find_in_root() {
+  local dir=$1
+  shift
+  (cd "$ROOT" && find "$dir" "$@" 2>/dev/null) | sed 's#^\./##' | filter_lintable
+}
+
+# nearest_catalogs FILE: the String Catalogs (not AppShortcuts.xcstrings) of the
+# closest folder, from the file's own up to the root, whose tree holds any: the
+# stand-in for the target's catalog.
+nearest_catalogs() {
+  local dir found
+  dir=$(dirname "$1")
+  while :; do
+    found=$(find_in_root "$dir" -name '*.xcstrings' ! -name 'AppShortcuts.xcstrings')
+    if [ -n "$found" ]; then printf '%s\n' "$found"; return 0; fi
+    [ "$dir" != . ] || return 0
+    dir=$(dirname "$dir")
+  done
+}
+
+check_localization() {
+  local swift catalogs catalog locales file line key loc keys problems=0 legacy=0 many=0
+  if [ "$(conf_get check_localization true)" = false ]; then
+    note "App Intents localization check disabled by check_localization=false"
+    return 0
+  fi
+  swift=$(cd "$ROOT" && all_swift_files | sort -u | filter_lintable)
+  catalogs=$(find_in_root . -name AppShortcuts.xcstrings)
+  [ -n "$catalogs" ] || [ -n "$(cd "$ROOT" && printf '%s\n' "$swift" | grep -v '^$' | tr '\n' '\0' | xargs -0 grep -l -E 'AppShortcutsProvider|AppIntent' 2>/dev/null)" ] || return 0
+  if [ -z "$catalogs" ] && [ -n "$(find_in_root . -name AppShortcuts.strings)" ]; then
+    note "App Shortcuts phrases are in AppShortcuts.strings, not a String Catalog: not checked"
+    legacy=1
+  fi
+  # The app's locales come from its own String Catalogs (an XcodeGen project has
+  # no committed project.pbxproj to read knownRegions from).
+  locales=$(find_in_root . -name '*.xcstrings' ! -name AppShortcuts.xcstrings | sed "s#^#$ROOT/#" |
+    tr '\n' '\0' | xargs -0 osascript -l JavaScript -e "$LOCALIZATION_JS" locales 2>/dev/null)
+  # A phrase needs a catalog entry only when the app has a second language.
+  [ "$(printf '%s\n' "$locales" | grep -c .)" -gt 1 ] && many=1
+  keys=""
+  while IFS= read -r file; do
+    [ -n "$file" ] && keys="$keys$(localization_js keys "$ROOT/$file")
+"
+  done <<EOF
+$catalogs
+EOF
+  # Every phrase in Swift has a key in an AppShortcuts.xcstrings.
+  while IFS= read -r file; do
+    [ "$legacy" = 0 ] && [ -n "$file" ] && grep -q 'AppShortcutsProvider' "$ROOT/$file" 2>/dev/null || continue
+    [ -n "$catalogs" ] || [ "$many" = 1 ] || continue
+    while IFS="$(printf '\t')" read -r line key; do
+      if ! printf '%s' "$keys" | grep -qxF -- "$key"; then
+        if [ -n "$catalogs" ]; then
+          say "    $file:$line: App Shortcuts phrase '$key' is missing from AppShortcuts.xcstrings"
+        else
+          say "    $file:$line: App Shortcuts phrase '$key' is not localized: the project has no AppShortcuts.xcstrings"
+        fi
+        problems=$((problems + 1))
+      fi
+    done <<EOF
+$(shortcut_phrases "$ROOT/$file")
+EOF
+  done <<EOF
+$swift
+EOF
+  # Every key is translated for every app locale.
+  if [ -n "$catalogs" ] && [ -z "$locales" ]; then
+    note "no String Catalog besides AppShortcuts.xcstrings names the app's locales: translations not checked"
+  fi
+  while IFS= read -r file; do
+    [ -n "$file" ] && [ -n "$locales" ] || continue
+    # shellcheck disable=SC2086 # the locales are a word list
+    while IFS="$(printf '\t')" read -r key loc; do
+      [ -n "$key" ] || continue
+      say "    $file: App Shortcuts phrase '$key' has no $loc translation"
+      problems=$((problems + 1))
+    done <<EOF2
+$(localization_js missing "$ROOT/$file" $locales)
+EOF2
+  done <<EOF
+$catalogs
+EOF
+  # Every App Intent title key exists in the nearest String Catalog.
+  while IFS= read -r file; do
+    [ -n "$file" ] && grep -q 'AppIntent' "$ROOT/$file" 2>/dev/null || continue
+    while IFS="$(printf '\t')" read -r line key; do
+      [ -n "$line" ] || continue
+      keys=""
+      while IFS= read -r catalog; do
+        [ -n "$catalog" ] && keys="$keys$(localization_js keys "$ROOT/$catalog")
+"
+      done <<EOF
+$(nearest_catalogs "$file")
+EOF
+      # No String Catalog above the intent: the project localizes with .strings files.
+      [ -n "$(nearest_catalogs "$file")" ] || continue
+      if ! printf '%s' "$keys" | grep -qxF -- "$key"; then
+        say "    $file:$line: App Intent title '$key' is missing from the nearest String Catalog"
+        problems=$((problems + 1))
+      fi
+    done <<EOF
+$(intent_titles "$ROOT/$file")
+EOF
+  done <<EOF
+$swift
+EOF
+  [ "$problems" -eq 0 ]
+}
+
+# check_development_language: the development language is English unless ios-verify.conf sets development_language: every String
+# Catalog's sourceLanguage, an XcodeGen project.yml's developmentLanguage and every
+# project's developmentRegion. check_localization=false turns it off too.
+check_development_language() {
+  local want file got problems=0
+  [ "$(conf_get check_localization true)" = false ] && return 0
+  want=$(conf_get development_language en)
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    got=$(sed -n 's/.*"sourceLanguage"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/$file" | head -n 1)
+    if [ -n "$got" ] && [ "$got" != "$want" ]; then
+      say "    $file: source language is $got, the development language is $want"
+      problems=$((problems + 1))
+    fi
+  done <<EOF
+$(find_in_root . -name '*.xcstrings')
+EOF
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    got=$(sed -n 's/^[[:space:]]*developmentLanguage:[[:space:]]*["\047]\{0,1\}\([A-Za-z_-]*\).*/\1/p' "$ROOT/$file" | head -n 1)
+    if [ -n "$got" ] && [ "$got" != "$want" ]; then
+      say "    $file: developmentLanguage is $got, the development language is $want"
+      problems=$((problems + 1))
+    fi
+  done <<EOF
+$(find_in_root . -maxdepth 2 -name project.yml)
+EOF
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    got=$(sed -n 's/.*developmentRegion = "\{0,1\}\([A-Za-z_-]*\)"\{0,1\};.*/\1/p' "$ROOT/$file" | head -n 1)
+    if [ -n "$got" ] && [ "$got" != "$want" ]; then
+      say "    $file: developmentRegion is $got, the development language is $want"
+      problems=$((problems + 1))
+    fi
+  done <<EOF
+$(find_in_root . -name project.pbxproj)
+EOF
+  [ "$problems" -eq 0 ]
+}
+
+stage_checks() {
+  stage_begin checks
+  if ! load_build_settings; then
+    stage_fail
+    show_problems "$VDIR/build-settings.err"
+    fail_gate 1
+  fi
+  if check_device_family && check_entitlements && check_localization && check_development_language; then
+    stage_ok
+  else
+    stage_fail
+    fail_gate 1
+  fi
+}
+
+# --------------------------------------------------------------- lint stage
+
+BASE_REF=""
+ALL_FILES=0
+FIX=0
+LINT_BASE=""
+
+# resolve_base sets LINT_BASE to a merge-base commit, or leaves it empty. An
+# explicit --base that does not resolve is a usage error, not a fallback.
+resolve_base() {
+  local ref mb upstream current
+  if [ -n "$BASE_REF" ]; then
+    mb=$(git -C "$ROOT" merge-base HEAD "$BASE_REF" 2>/dev/null)
+    [ -n "$mb" ] || die "--base $BASE_REF does not resolve to a commit"
+    LINT_BASE=$mb
+    return 0
+  fi
+  for ref in origin/main origin/HEAD origin/master main master; do
+    mb=$(git -C "$ROOT" merge-base HEAD "$ref" 2>/dev/null) && [ -n "$mb" ] && { LINT_BASE=$mb; return 0; }
+  done
+  # A branch that tracks its base (feature --track origin/develop). A branch whose
+  # upstream is its own remote copy (a pushed or shallow-cloned feature branch) is
+  # not a base, even with local commits on top: it would lint only those commits.
+  upstream=$(git -C "$ROOT" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null)
+  current=$(git -C "$ROOT" branch --show-current 2>/dev/null)
+  [ -n "$upstream" ] || return 1
+  [ "${upstream#*/}" != "$current" ] || return 1
+  mb=$(git -C "$ROOT" merge-base HEAD '@{upstream}' 2>/dev/null)
+  if [ -n "$mb" ] && [ "$mb" != "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" ]; then
+    LINT_BASE=$mb
+    return 0
+  fi
+  return 1
+}
+
+# excluded_filter CONFIG: reads file names, prints those the config's
+# `excluded:` list (a SwiftLint config, paths relative to the repository root)
+# does not exclude. swift-format has no such list, so this is how it honours it.
+excluded_filter() {
+  local patterns file pattern keep
+  # Block lists ("- Generated") and one-line lists ("[Generated, Tools]") are read.
+  patterns=$(awk '
+    /^excluded:/ {
+      rest = $0
+      sub(/^excluded:[[:space:]]*/, "", rest)
+      if (rest ~ /^\[/) {
+        gsub(/[][]/, "", rest)
+        n = split(rest, items, ",")
+        for (i = 1; i <= n; i++) {
+          gsub(/^[[:space:]]+|[[:space:]]+$|["\047]/, "", items[i])
+          if (items[i] != "") print items[i]
+        }
+        next
+      }
+      on = 1
+      next
+    }
+    on && /^[[:space:]]*-/ { sub(/^[[:space:]]*-[[:space:]]*/, ""); gsub(/["\047]/, ""); print; next }
+    on && /^[^[:space:]#]/ { on = 0 }' "$1")
+  while IFS= read -r file; do
+    keep=1
+    while IFS= read -r pattern; do
+      pattern=${pattern#./}
+      [ -n "$pattern" ] || continue
+      # Paths are relative to the repository root, where the config lives, as in
+      # SwiftLint: "Generated" excludes ./Generated, never App/Generated.
+      # shellcheck disable=SC2254 # the pattern is a glob on purpose
+      case "$file" in
+        $pattern | $pattern/*) keep=0; break ;;
+      esac
+    done <<EOF
+$patterns
+EOF
+    if [ "$keep" = 1 ]; then printf '%s\n' "$file"; fi
+  done
+}
+
+# changed_lint_configs prints the rule files that differ from the base (committed,
+# staged, unstaged, new or deleted): .swiftlint.yml, .swift-format, ios-verify.conf
+# and the SwiftLint baseline when it lives in the repository.
+changed_lint_configs() {
+  local baseline
+  baseline=$(baseline_rel)
+  {
+    git -C "$ROOT" diff --name-only "$LINT_BASE" -- .swiftlint.yml .swift-format ios-verify.conf ${baseline:+"$baseline"}
+    git -C "$ROOT" ls-files --others --exclude-standard -- .swiftlint.yml .swift-format ios-verify.conf ${baseline:+"$baseline"}
+  } | sort -u
+}
+
+# ---- Baseline growth check ------------------------------------------------------
+# What it is: SwiftLint's baseline (`--baseline`, written by `ios-verify baseline`)
+# freezes the violations old code already has, so only new ones fail. SwiftLint itself
+# never checks whether the baseline file grew, so re-recording it after writing new
+# violations would freeze those too and the gate would stay green. The baseline growth
+# check closes that gap: when the baseline changed against the base, the count of its
+# entries per rule may stay or drop, never grow.
+# Why per rule and not in total: fixing two old `force_try` sites must not pay for five
+# new `force_unwrapping` ones. Why by `ruleIdentifier`: SwiftLint matches entries by
+# reason text, which changes with line counts and SwiftLint versions, while a rule id
+# changes only when SwiftLint renames a rule (then the new id counts from zero, see the
+# accepted cost of baseline_growth_check).
+# Exceptions: a rule that had no entries in the base's baseline enters with any count
+# when this change names its id on an added line of .swiftlint.yml (that is how a rule
+# a review asked for starts from a baseline; a rule that already had entries can never
+# grow, named or not); a baseline the base did not have is a first recording and passes
+# (freezing legacy code is what `ios-verify baseline` is for).
+# When it does not run: with `--all`, in the gate or `ios-verify lint --all` (no base to
+# compare with), and for a baseline outside the repository (git cannot show the base's
+# version), where the lint says it was skipped.
+
+# baseline_rel prints the SwiftLint baseline's path relative to the repository root, or
+# nothing when the conf points outside the repository (git cannot show the base's
+# version of a file outside it).
+baseline_rel() {
+  local baseline
+  baseline=$(conf_get swiftlint_baseline .swiftlint.baseline.json)
+  case "$baseline" in
+    "$ROOT"/*) baseline=${baseline#"$ROOT"/} ;;
+    /*) return 0 ;;
+  esac
+  # The result is compared with the names git prints, which are canonical. Rule: resolve
+  # the path segment by segment, so ./a/b, a//b, a/./b and x/../a/b all equal git's a/b.
+  # Reason: a non-canonical spelling never matched and silently skipped the growth
+  # check. Accepted cost: the resolution is lexical, so ../<repo name>/a, which
+  # re-enters the repository, counts as outside it and the check says it was skipped.
+  printf '%s\n' "$baseline" | awk -F/ '{
+    n = 0
+    for (i = 1; i <= NF; i++) {
+      if ($i == "" || $i == ".") continue
+      if ($i == "..") { if (n == 0) exit; n--; continue }
+      part[++n] = $i
+    }
+    out = ""
+    for (i = 1; i <= n; i++) out = out (i > 1 ? "/" : "") part[i]
+    if (out != "") print out
+  }'
+}
+
+# base_baseline_rel prints the baseline path that the base's own ios-verify.conf names.
+# Reason: a change that moves the baseline (git mv plus a new conf value) must still be
+# compared with the base's baseline; looking only at the new path would make every moved
+# baseline a "first recording" and reset its counts.
+base_baseline_rel() {
+  local saved=$CONF
+  CONF="$VDIR/baseline-growth-base.conf"
+  git -C "$ROOT" show "$LINT_BASE:ios-verify.conf" >"$CONF" 2>/dev/null || rm -f "$CONF"
+  baseline_rel
+  CONF=$saved
+}
+
+# baseline_counts: reads a SwiftLint baseline (JSON) on stdin and prints "rule count"
+# per rule id, sorted by rule. Plain grep/sed/awk because ios-verify adds no dependency
+# (no jq) and runs on the stock bash 3.2.
+baseline_counts() {
+  grep -o '"ruleIdentifier" *: *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/' | sort | uniq -c |
+    awk '{ print $2, $1 }'
+}
+
+# baseline_growth_check REL: compares the count per rule of the baseline at REL with the
+# base's baseline and prints each rule that grew or was adopted.
+# Returns 1 when a rule grew, else 0. Rule: a count may stay or drop, never grow.
+# Reason: a baseline that grows silently turns every new violation into legacy. Accepted
+# cost: a rule the change does not name in .swiftlint.yml fails until its new
+# violations are fixed or the rule is named there; this hits a SwiftLint upgrade that
+# enables a new default rule or renames a rule id (the new id starts from zero).
+baseline_growth_check() {
+  local rel=$1 base_rel rule before after yml_diff grown=0
+  base_rel=$(base_baseline_rel)
+  if [ -z "$base_rel" ] || ! git -C "$ROOT" cat-file -e "$LINT_BASE:$base_rel" 2>/dev/null; then
+    say "  lint: baseline: first recorded, $(grep -o '"ruleIdentifier"' "$ROOT/$rel" | grep -c .) entries"
+    return 0
+  fi
+  git -C "$ROOT" show "$LINT_BASE:$base_rel" | baseline_counts >"$VDIR/baseline-growth-base.txt"
+  baseline_counts <"$ROOT/$rel" >"$VDIR/baseline-growth-now.txt"
+  # Adoption reads only the lines this change added to .swiftlint.yml. Rule: a rule with
+  # no entries at the base may enter with any count only when its id is on an added
+  # line. Reason: any edit of .swiftlint.yml must not open the baseline to every rule,
+  # and deleting a comment that names a rule enables nothing. Only a rule with no
+  # entries at the base can be adopted: otherwise one added comment naming an existing
+  # rule would let its count grow again. Accepted cost: the match is a word match on
+  # the added lines, so an added comment that names a new rule adopts it too (the diff
+  # shows that line to a reviewer); enabling a rule by deleting it from disabled_rules
+  # is not adoption, so name it on an added line as well.
+  # The headers (+++ b/...) are dropped, while an unindented YAML list item, which diffs
+  # as "+- rule", is kept. --no-color and --no-ext-diff keep a user's git settings from
+  # changing the diff text that is parsed here.
+  yml_diff=$(git -C "$ROOT" diff --no-color --no-ext-diff -U0 "$LINT_BASE" -- .swiftlint.yml |
+    grep -E '^\+' | grep -Ev '^\+\+\+ (b/|/dev/null)')
+  while read -r rule after; do
+    before=$(awk -v r="$rule" '$1 == r { print $2 }' "$VDIR/baseline-growth-base.txt")
+    before=${before:-0}
+    [ "$after" -gt "$before" ] || continue
+    if [ "$before" -eq 0 ] && printf '%s\n' "$yml_diff" | grep -qw -- "$rule"; then
+      say "  lint: baseline adopted: $rule $after"
+    else
+      say "  lint: baseline grew: $rule: $before -> $after (fix the new violations; only a rule this change names in .swiftlint.yml may enter the baseline)"
+      grown=1
+    fi
+  done <"$VDIR/baseline-growth-now.txt"
+  return "$grown"
+}
+
+# filter_lintable: reads file names. Both tools skip generated and dependency
+# folders, and the project's own `excluded:` list applies to swift-format too.
+filter_lintable() {
+  grep -Ev '(^|/)(Pods|\.build|DerivedData|build|\.claude|\.codex)/' |
+    { if [ -f "$ROOT/.swiftlint.yml" ]; then excluded_filter "$ROOT/.swiftlint.yml"; else cat; fi; }
+}
+
+all_swift_files() {
+  git -C "$ROOT" ls-files -- '*.swift'
+  git -C "$ROOT" ls-files --others --exclude-standard -- '*.swift'
+}
+
+# run_linters LIST FORMAT-LOG LINT-LOG: swift-format and swiftlint, each with the
+# project's own config (CFG_FORMAT, CFG_LINT; an empty one is skipped), on the
+# files in LIST. Returns 1 when either reports a violation.
+run_linters() {
+  local list=$1 format_log=$2 lint_log=$3 status=0
+  : >"$format_log"
+  : >"$lint_log"
+  [ -s "$list" ] || return 0
+  if [ -n "$CFG_FORMAT" ]; then
+    tr '\n' '\0' <"$list" | xargs -0 "$SWIFT_FORMAT" lint --strict --configuration "$CFG_FORMAT" \
+      >"$format_log" 2>&1 || status=1
+  fi
+  if [ -n "$CFG_LINT" ]; then
+    # Absolute paths: SwiftLint 0.65.1 matches a baseline entry to a relative file
+    # argument only when the working directory has no symlink in its path (a root
+    # under /var or /tmp, which resolve to /private, never matched).
+    awk -v root="$ROOT" '{ print root "/" $0 }' "$list" | tr '\n' '\0' | xargs -0 swiftlint lint --strict --quiet --force-exclude --cache-path "$VDIR/swiftlint-cache" --config "$CFG_LINT" \
+      ${LINT_EXTRA[@]+"${LINT_EXTRA[@]}"} >"$lint_log" 2>&1 || status=1
+  fi
+  return "$status"
+}
+
+# lint_configs sets CFG_FORMAT and CFG_LINT to the project's own committed configs
+# (the plugin ships no lint rules; a missing config skips that linter) and
+# LINT_EXTRA to the SwiftLint baseline arguments.
+lint_configs() {
+  local baseline
+  CFG_FORMAT="" CFG_LINT=""
+  if [ -f "$ROOT/.swift-format" ]; then CFG_FORMAT="$ROOT/.swift-format"; fi
+  if [ -f "$ROOT/.swiftlint.yml" ]; then CFG_LINT="$ROOT/.swiftlint.yml"; fi
+  baseline=$(conf_get swiftlint_baseline .swiftlint.baseline.json)
+  case "$baseline" in
+    /*) ;;
+    *) baseline="$ROOT/$baseline" ;;
+  esac
+  LINT_EXTRA=()
+  if [ -f "$baseline" ]; then LINT_EXTRA=(--baseline "$baseline"); fi
+}
+
+# attached_root: the repository is attached to ios-verify (an ios-verify.conf, or
+# an Xcode project, workspace or XcodeGen spec at its root).
+attached_root() {
+  local candidate
+  [ -f "$CONF" ] && return 0
+  for candidate in "$ROOT"/*.xcodeproj "$ROOT"/*.xcworkspace "$ROOT"/project.yml; do
+    [ -e "$candidate" ] && return 0
+  done
+  return 1
+}
+
+# session-start: the ios-dev SessionStart hook (hooks/hooks.json). Reads the hook's
+# JSON on stdin and, in a project attached to ios-verify, prints the output folder;
+# Claude Code adds that stdout to Claude's context, so the skills' <output> paths
+# resolve without a Bash call. Anywhere else it prints nothing. It creates nothing.
+cmd_session_start() {
+  local cwd top
+  cwd=$(plutil -extract cwd raw -o - - 2>/dev/null) || return 0
+  [ -d "$cwd" ] || return 0
+  top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || return 0
+  IOS_VERIFY_ROOT=$top
+  init_root
+  attached_root || return 0
+  say "ios-dev output folder for this project: $OUT_DIR"
+  say "Write plans, decision logs, retros and review files under it as <output>/specs/<feature>/ and <output>/review/, never in the project; ios-verify keeps its logs in <output>/verify/."
+}
+
+# lint-hook: the ios-dev PostToolUse hook (hooks/hooks.json). Reads the hook's JSON
+# on stdin and lints the one Swift file Claude just wrote or edited with the
+# project's own configs and baseline. A violation exits 2 with the lines on
+# stderr, which Claude Code shows to Claude. A .swiftlint.yml with no swiftlint on
+# PATH exits 0 with a systemMessage that names the install. Everything else exits 0
+# in silence (another file type, unreadable input, a repository not attached to
+# ios-verify or without a lint config, an excluded file, a missing swift-format).
+cmd_lint_hook() {
+  local file dir top prefix rel list missing
+  file=$(plutil -extract tool_input.file_path raw -o - - 2>/dev/null) || return 0
+  case "$file" in *.swift) ;; *) return 0 ;; esac
+  [ -f "$file" ] || return 0
+  # The root as the path the file came by, not its physical one: SwiftLint 0.65.1
+  # matches no baseline entry under a symlink-resolved /private path.
+  dir=$(cd "$(dirname "$file")" 2>/dev/null && pwd) || return 0
+  prefix=$(git -C "$dir" rev-parse --show-prefix 2>/dev/null) || return 0
+  prefix=${prefix%/}
+  if [ -n "$prefix" ]; then top=${dir%/"$prefix"}; else top=$dir; fi
+  IOS_VERIFY_ROOT=$top
+  init_root
+  attached_root || return 0
+  rel=${prefix:+$prefix/}$(basename "$file")
+  lint_configs
+  # Rule: a project with a .swiftlint.yml and no swiftlint says so on every edit.
+  # Reason: SwiftLint is a requirement of the plugin; a hook that skipped in silence
+  # let a turn look linted when it was not. Accepted cost: one line per Swift edit
+  # until SwiftLint is installed (the gate's preflight is red as well).
+  missing=""
+  if [ -n "$CFG_LINT" ] && ! command -v swiftlint >/dev/null 2>&1; then
+    CFG_LINT=""
+    missing="SwiftLint not installed: lint not run. Install it with: brew install swiftlint"
+  fi
+  if [ -n "$CFG_FORMAT" ]; then
+    SWIFT_FORMAT="${IOS_VERIFY_SWIFT_FORMAT:-$(xcrun --find swift-format 2>/dev/null || command -v swift-format)}"
+    [ -x "$SWIFT_FORMAT" ] || CFG_FORMAT=""
+  fi
+  if [ -z "$CFG_FORMAT" ] && [ -z "$CFG_LINT" ]; then lint_hook_notice "$missing"; return 0; fi
+  mkdir -p "$VDIR" || return 0
+  list="$VDIR/hook-files.txt"
+  printf '%s\n' "$rel" | filter_lintable >"$list"
+  [ -s "$list" ] || return 0
+  cd "$ROOT" || return 0
+  if run_linters "$list" "$VDIR/hook-format.log" "$VDIR/hook-lint.log"; then
+    lint_hook_notice "$missing"
+    return 0
+  fi
+  {
+    printf 'ios-verify lint: %s breaks the project'"'"'s lint rules; fix it before going on:\n' "$rel"
+    cat "$VDIR/hook-format.log" "$VDIR/hook-lint.log" | sed "s#$ROOT/##" | head -n 40 | sed 's/^/  /'
+    if [ -n "$missing" ]; then printf '  %s\n' "$missing"; fi
+  } >&2
+  # One line per violation for the run's feedback count (sdd-run); no file name.
+  mkdir -p "$OUT_DIR/run" && echo 1 >>"$OUT_DIR/run/lint-findings.log"
+  return 2
+}
+
+# lint_hook_notice TEXT: shows TEXT to the owner as the hook's JSON systemMessage
+# (stdout, exit 0); nothing when TEXT is empty. TEXT holds no quote or backslash.
+lint_hook_notice() {
+  [ -n "$1" ] || return 0
+  printf '{"systemMessage": "ios-dev: %s"}\n' "$1"
+}
+
+# The lint never fails on a violation in a file the change did not touch: only the
+# Swift files changed against the merge base (or, with no base, against HEAD) can
+# fail it; --all lints the whole tree. When a rule file changed, the untouched files
+# are linted too and their violations are reported as pre-existing, not failing (a
+# strict lint of an untouched file pushes the agent into an out-of-scope refactor).
+stage_lint() {
+  local list rest status=0 count changed_configs rel baseline_grew=0
+  stage_begin lint
+  list="$VDIR/lint-files.txt"
+  rest="$VDIR/lint-untouched-files.txt"
+  : >"$rest.raw"
+  if [ "$ALL_FILES" = 1 ]; then
+    all_swift_files | sort -u >"$list.raw"
+  elif resolve_base; then
+    {
+      git -C "$ROOT" diff --name-only --diff-filter=ACMR "$LINT_BASE" -- '*.swift'
+      git -C "$ROOT" ls-files --others --exclude-standard -- '*.swift'
+    } | sort -u >"$list.raw"
+    changed_configs=$(changed_lint_configs)
+    # Baseline growth check: the per-rule count of the SwiftLint baseline may not grow
+    # against the base's baseline. It runs when the baseline in use differs from the
+    # base's: its file changed, or the conf now names another file than the base's
+    # conf did (pointing at a bigger, unchanged file must not pass). A missing file
+    # freezes nothing, so there is nothing to check.
+    rel=$(baseline_rel)
+    if [ -z "$rel" ]; then
+      say "  lint: baseline outside the repository, baseline growth check skipped"
+    elif [ -f "$ROOT/$rel" ] && { printf '%s\n' "$changed_configs" | grep -qxF -- "$rel" ||
+      [ "$rel" != "$(base_baseline_rel)" ]; }; then
+      baseline_growth_check "$rel" || baseline_grew=1
+    fi
+    if [ -n "$changed_configs" ]; then
+      say "  lint: the untouched Swift files too, for pre-existing violations only, because $(printf '%s\n' "$changed_configs" | paste -sd' ' -) changed since the base"
+      all_swift_files | sort -u | comm -23 - "$list.raw" >"$rest.raw"
+    fi
+  else
+    # Without a base the lint cannot tell what the change touched, and linting
+    # against HEAD would pass every committed violation: stop instead.
+    stage_fail
+    note "no base: pass --base REF or --all (none of origin/main, origin/HEAD, origin/master, main, master or a tracked base branch resolves; --base HEAD lints only uncommitted files)"
+    fail_gate 2
+  fi
+  lint_configs
+  if [ -z "$CFG_FORMAT" ]; then say "  lint: swift-format skipped, the project has no .swift-format"; fi
+  if [ -z "$CFG_LINT" ]; then say "  lint: swiftlint skipped, the project has no .swiftlint.yml"; fi
+  if [ -z "$CFG_FORMAT" ] && [ -z "$CFG_LINT" ]; then
+    stage_ok "skipped: no project lint config"
+    return 0
+  fi
+  # A grown baseline fails the stage before the changed files are linted, and even
+  # when no Swift file changed: the new violations are hidden by the baseline, so
+  # linting the files could never catch them. It only matters when SwiftLint runs.
+  if [ "$baseline_grew" = 1 ] && [ -n "$CFG_LINT" ]; then
+    stage_fail
+    say "    the SwiftLint baseline may only shrink: re-record it with ios-verify baseline after fixing the new violations"
+    fail_gate 1
+  fi
+  filter_lintable <"$list.raw" >"$list"
+  filter_lintable <"$rest.raw" >"$rest"
+  count=$(grep -c . "$list")
+  cd "$ROOT" || return 1
+  if [ -s "$rest" ] && ! run_linters "$rest" "$VDIR/format-untouched.log" "$VDIR/lint-untouched.log"; then
+    say "  lint: pre-existing violations in untouched files, not failing: $VDIR/format-untouched.log, $VDIR/lint-untouched.log"
+  fi
+  if [ "$count" -eq 0 ]; then
+    stage_ok "no changed Swift files against ${LINT_BASE:-HEAD}; use --all to lint every file"
+    return 0
+  fi
+  if [ "$FIX" = 1 ] && [ -n "$CFG_FORMAT" ]; then
+    tr '\n' '\0' <"$list" | xargs -0 "$SWIFT_FORMAT" format --in-place --configuration "$CFG_FORMAT" \
+      >"$VDIR/format.log" 2>&1
+  fi
+  run_linters "$list" "$VDIR/format.log" "$VDIR/lint.log" || status=1
+  if [ "$status" -ne 0 ]; then
+    stage_fail
+    if [ -s "$VDIR/format.log" ]; then sed 's/^/    /' "$VDIR/format.log" | head -n 25; fi
+    if [ -s "$VDIR/lint.log" ]; then sed 's/^/    /' "$VDIR/lint.log" | head -n 25; fi
+    say "    logs: $VDIR/format.log, $VDIR/lint.log (format fixes: ios-verify lint --fix)"
+    fail_gate 1
+  fi
+  stage_ok "$count file(s)"
+}
+
+# --------------------------------------------------------------- simulators
+
+SIM_NAME_BASE=""
+
+# sim_find NAME [OS]: the UDID of an available device with that exact name.
+sim_find() {
+  xcrun simctl list devices available | awk -v name="$1" -v os="${2-}" '
+    /^-- / { runtime = $0; next }
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      if (match(line, / \([0-9A-F]+-[0-9A-F-]+\) \(/) == 0) next
+      dev = substr(line, 1, RSTART - 1)
+      udid = substr(line, RSTART + 2, RLENGTH - 5)
+      if (dev != name) next
+      if (os != "" && runtime !~ "iOS " os) next
+      print udid
+      exit
+    }'
+}
+
+sim_state() {
+  xcrun simctl list devices available | grep -F "$1" | head -n 1 | sed -E 's/.*\(([A-Za-z ]+)\)[[:space:]]*$/\1/'
+}
+
+# sim_pick DEVICE OS prints "TYPE_ID<TAB>RUNTIME_ID<TAB>DEVICE<TAB>VERSION": the newest
+# available iOS runtime (of version OS when pinned) that supports DEVICE, or, with no
+# DEVICE, its newest standard "iPhone N" (never Duo, Plus, Pro or SE).
+# Rule: pick only a runtime that supports the device. Reason: a runtime can carry a
+# single device type (an iPhone Duo-only 27.1 made the gate pass an empty
+# destination to xcodebuild, rehearsal 2026-12-05). Accepted cost: python3 from the
+# Command Line Tools, which ios-verify already requires for sdd-run.
+sim_pick() {
+  xcrun simctl list runtimes available -j | python3 -c '
+import json, re, sys
+device, os_version = sys.argv[1], sys.argv[2]
+def key(v): return [int(p) for p in re.findall(r"\d+", v)]
+runtimes = [r for r in json.load(sys.stdin).get("runtimes", [])
+            if r.get("platform", "iOS") == "iOS" and r.get("isAvailable", True)
+            and (not os_version or r.get("version") == os_version)]
+for r in sorted(runtimes, key=lambda r: key(r.get("version", "0")), reverse=True):
+    types = {t["name"]: t["identifier"] for t in r.get("supportedDeviceTypes", [])}
+    name = device if device in types else None
+    if not device:
+        standard = [n for n in types if re.fullmatch(r"iPhone \d+", n)]
+        name = max(standard, key=key) if standard else None
+    if name:
+        print("\t".join([types[name], r["identifier"], name, r["version"]]))
+        sys.exit(0)
+sys.exit(1)
+' "$1" "$2"
+}
+
+# sim_ensure NAME prints the UDID of that device, creating it when missing.
+sim_ensure() {
+  local name=$1 device_type os udid type_id runtime_id picked
+  device_type=$(conf_get device)
+  os=$(conf_get os)
+  udid=$(sim_find "$name" "$os")
+  if [ -n "$udid" ]; then
+    register_device "$udid"
+    printf '%s' "$udid"
+    return 0
+  fi
+  if ! picked=$(sim_pick "$device_type" "$os"); then
+    note "no installed iOS simulator runtime${os:+ $os} supports ${device_type:-a standard iPhone}: install one with 'xcodebuild -downloadPlatform iOS${os:+ -buildVersion $os}' (or see 'xcrun simctl runtime list' for images already on disk), or change os=/device= in ios-verify.conf"
+    return 1
+  fi
+  IFS=$'\t' read -r type_id runtime_id device_type os <<<"$picked"
+  udid=$(xcrun simctl create "$name" "$type_id" "$runtime_id") || return 1
+  register_device "$udid"
+  note "created simulator '$name' ($udid)"
+  printf '%s' "$udid"
+}
+
+# destination_for ROLE (test|run) prints "platform=iOS Simulator,id=UDID" for
+# this worktree's own device. Never another session's: the name carries the
+# worktree directory.
+destination_for() {
+  local role=$1 udid name
+  # IOS_VERIFY_DESTINATION pins any destination, which ios-verify never erases.
+  if [ -n "${IOS_VERIFY_DESTINATION:-}" ]; then
+    printf '%s' "$IOS_VERIFY_DESTINATION"
+    return 0
+  fi
+  # The key, not the folder name alone: two worktrees named alike (a Codex worktree
+  # of the main checkout, two clones called app) must never share a device.
+  SIM_NAME_BASE="ios-verify $SCHEME $WT_KEY"
+  if [ "$role" = test ]; then name="$SIM_NAME_BASE tests"; else name="$SIM_NAME_BASE"; fi
+  udid=$(sim_ensure "$name") || return 1
+  printf 'platform=iOS Simulator,id=%s' "$udid"
+}
+
+udid_of_destination() {
+  case "$1" in
+    *,id=*) printf '%s' "${1##*,id=}" ;;
+  esac
+}
+
+# A leftover instance of the app on the test device takes the launch request
+# and drops the XCTest injection, so the runner hangs ("hung before
+# establishing connection"). Stop it before the run.
+stop_running_app() {
+  local udid=$1 ptype bundle
+  [ -n "$udid" ] || return 0
+  [ "$(sim_state "$udid")" = Booted ] || return 0
+  while IFS='|' read -r _ ptype _ _ _ bundle _; do
+    case "$ptype" in
+      *product-type.application) ;;
+      *) continue ;;
+    esac
+    [ -n "$bundle" ] || continue
+    if xcrun simctl terminate "$udid" "$bundle" >/dev/null 2>&1; then
+      note "stopped a running $bundle on the test device before the run"
+    fi
+  done <<EOF
+${BUILD_SETTINGS_TSV-}
+EOF
+}
+
+# -------------------------------------------------------------- xcodebuild
+
+XB_FLAGS_COMMON=(-skipPackagePluginValidation -skipMacroValidation -configuration Debug)
+TEST_TIMEOUT_FLAGS=(-test-timeouts-enabled YES -default-test-execution-time-allowance 30 -maximum-test-execution-time-allowance 60)
+
+# run_xcb CAP LOG ARGS...: xcodebuild under the watchdog for the current
+# stage. Prints the stage line; a timeout ends the whole run with exit 124.
+run_xcb() {
+  local cap=$1 log=$2 status note_text=""
+  shift 2
+  set -f # EXTRA_FLAGS is a word list: split it, never glob it
+  # shellcheck disable=SC2086
+  watch_run "$cap" "$IDLE_SECONDS" "$GRACE_SECONDS" "$log" xcodebuild "$@" $EXTRA_FLAGS
+  status=$?
+  set +f
+  RUN_XCB_STATUS=$status
+  if [ "$status" -eq 0 ]; then
+    case "$WATCH_ENDING" in marker | summary) note_text="($(describe_ending))" ;; esac
+    stage_ok "$note_text"
+    return 0
+  fi
+  stage_fail
+  say "    $(describe_ending)"
+  show_problems "$log"
+  if [ "$WATCH_ENDING" = idle ] || [ "$WATCH_ENDING" = cap ]; then
+    # A test run that timed out on a runner hang or a launch flake goes back to
+    # stage_tests, whose retry handles those; it still ends in 124 there.
+    if [ "${WATCH_TESTS:-0}" = 1 ] && grep -Eq "$RUNNER_HANG|$LAUNCH_FLAKE" "$log"; then return 124; fi
+    say "ios-verify: TIMEOUT at $STAGE_NAME after ${SECONDS}s"
+    exit 124
+  fi
+  return "$status"
+}
+
+stage_build() {
+  local dest=$1
+  stage_begin build
+  run_xcb "$BUILD_CAP" "$VDIR/build.log" \
+    "${XB_CONTAINER[@]}" -scheme "$SCHEME" -destination "$dest" "${XB_FLAGS_COMMON[@]}" \
+    -derivedDataPath "$DERIVED" build-for-testing || fail_gate 1
+}
+
+# summary_value JSON KEY: one top-level number of an xcresulttool summary
+# (plutil reads JSON and ships with macOS). The per-device numbers differ from
+# the top-level ones when tests are parameterized, so only these are read.
+summary_value() {
+  printf '%s' "$1" | plutil -extract "$2" raw -o - - 2>/dev/null
+}
+
+# count_tests BUNDLE STAGE: an exit 0 is not a pass by itself. The executed-test
+# counts come from the result bundle, not from the log, where XCTest and Swift
+# Testing report separately ("Executed 0 tests" next to a Swift Testing run); the
+# one exception is the summary ending, handled in stage_tests. No
+# test executed (none found, a filter that matched nothing, all skipped) or an
+# unreadable bundle fails the gate.
+count_tests() {
+  local bundle=$1 json total passed failed skipped expected tool
+  stage_begin "$2"
+  if [ -n "${IOS_VERIFY_XCRESULTTOOL:-}" ]; then tool=("$IOS_VERIFY_XCRESULTTOOL"); else tool=(xcrun xcresulttool); fi
+  # xcresulttool's summary prints JSON by default; it has no --format option.
+  json=$("${tool[@]}" get test-results summary --path "$bundle" 2>"$VDIR/count.err")
+  total=$(summary_value "$json" totalTestCount)
+  case "$total" in
+    '' | *[!0-9]*)
+      stage_fail
+      say "    cannot read the test counts from $bundle"
+      sed 's/^/    /' "$VDIR/count.err" | head -n 5
+      fail_gate 1
+      ;;
+  esac
+  passed=$(summary_value "$json" passedTests)
+  failed=$(summary_value "$json" failedTests)
+  skipped=$(summary_value "$json" skippedTests)
+  expected=$(summary_value "$json" expectedFailures)
+  if [ "$total" -eq 0 ] || [ $((${passed:-0} + ${failed:-0} + ${expected:-0})) -eq 0 ]; then
+    stage_fail
+    say "    no test ran (total $total, skipped ${skipped:-0}): the scheme or test plan has no test, a filter matched nothing, or every test was skipped"
+    say "    result bundle: $bundle"
+    fail_gate 1
+  fi
+  stage_ok "tests: ${passed:-0} passed, ${skipped:-0} skipped, ${failed:-0} failed"
+}
+
+# stage_tests NAME SCHEME CAP LOG-AND-BUNDLE-NAME DEST ACTION
+stage_tests() {
+  local name=$1 scheme=$2 cap=$3 base=$4 dest=$5 action=$6
+  local log="$VDIR/$base.log" bundle="$VDIR/$base.xcresult" udid attempt id status=1
+  local filter=()
+  # Read by watch_run through bash's dynamic scope: only a test run may end on its
+  # passing summaries (see tests_passed_in_log).
+  local WATCH_TESTS=1
+  udid=$(udid_of_destination "$dest")
+  for id in ${ONLY_TESTING[@]+"${ONLY_TESTING[@]}"}; do filter+=("-only-testing:$id"); done
+  for attempt in 1 2; do
+    stage_begin "$name"
+    stop_running_app "$udid"
+    rm -rf "$bundle"
+    run_xcb "$cap" "$log" \
+      "${XB_CONTAINER[@]}" -scheme "$scheme" -destination "$dest" "${XB_FLAGS_COMMON[@]}" \
+      -derivedDataPath "$DERIVED" -resultBundlePath "$bundle" "${TEST_TIMEOUT_FLAGS[@]}" \
+      ${filter[@]+"${filter[@]}"} "$action"
+    status=$RUN_XCB_STATUS
+    if [ "$status" -eq 0 ] && [ "$WATCH_ENDING" = summary ]; then
+      # A killed xcodebuild leaves its bundle unfinished, so the count comes from
+      # the summaries tests_passed_in_log already required to be whole and passing.
+      stage_begin "$name-count"
+      stage_ok "tests: $WATCH_TEST_COUNT passed, counted from the log (the result bundle was not finished)"
+      return 0
+    fi
+    if [ "$status" -eq 0 ]; then
+      count_tests "$bundle" "$name-count"
+      return 0
+    fi
+    # A simulator that fails to launch is a flake of the machine, not of the code:
+    # one more run, after shutting this worktree's own device down.
+    if [ "$attempt" -eq 1 ] && grep -Eq "$LAUNCH_FLAKE" "$log"; then
+      note "the simulator device failed to launch: retrying the test run once"
+      if [ -n "$udid" ] && [ -z "${IOS_VERIFY_DESTINATION:-}" ]; then
+        xcrun simctl shutdown "$udid" >/dev/null 2>&1
+      fi
+      continue
+    fi
+    if [ "$attempt" -eq 1 ] && grep -Eq "$RUNNER_HANG" "$log"; then
+      if [ -n "$udid" ] && [ -z "${IOS_VERIFY_DESTINATION:-}" ]; then
+        note "the test runner hung before connecting: erasing this worktree's own test device, retrying once"
+        xcrun simctl shutdown "$udid" >/dev/null 2>&1
+        xcrun simctl erase "$udid" >/dev/null 2>&1
+        continue
+      fi
+      note "the test runner hung before connecting and the device is pinned (IOS_VERIFY_DESTINATION) or unresolved, so it is left alone: erase it (xcrun simctl erase) and rerun"
+    fi
+    break
+  done
+  say "    result bundle: $bundle"
+  if [ "$status" -eq 124 ]; then
+    say "ios-verify: TIMEOUT at $STAGE_NAME after ${SECONDS}s"
+    exit 124
+  fi
+  fail_gate 1
+}
+
+# ------------------------------------------------------------------- stages
+
+ONLY_TESTING=()
+WITH_UI=0
+NEEDS_XCODE=1
+NEEDS_LINT=1
+
+BUILD_SETTINGS_LOADED=0
+
+# The checks stage already loaded the settings in a full gate; a focused run reuses
+# the last run's file.
+ensure_build_settings() {
+  if [ "$BUILD_SETTINGS_LOADED" = 1 ]; then return 0; fi
+  if [ -f "$VDIR/build-settings.txt" ] && [ "${#ONLY_TESTING[@]}" -gt 0 ]; then
+    parse_build_settings
+  else
+    load_build_settings
+  fi
+}
+
+cmd_gate() {
+  local dest ui_scheme
+  ui_scheme=$(conf_get ui_scheme)
+  if [ "$WITH_UI" = 1 ] && [ -z "$ui_scheme" ]; then die "--ui needs ui_scheme= in ios-verify.conf"; fi
+  mkdir -p "$VDIR"
+  arm_result
+  : >"$VDIR/summary.txt"
+  say "ios-verify: $(basename "$ROOT"), scheme $SCHEME, plugin $(plugin_stamp)"
+  say_watchdog
+  if [ "${#ONLY_TESTING[@]}" -gt 0 ]; then NEEDS_LINT=0; fi
+  stage_preflight
+  if [ "${#ONLY_TESTING[@]}" -eq 0 ]; then
+    stage_checks
+    stage_lint
+  fi
+  ensure_build_settings
+  dest=$(destination_for test) || { stage_begin simulator; stage_fail; fail_gate 2; }
+  if [ "$WITH_UI" = 1 ] && [ "${#ONLY_TESTING[@]}" -gt 0 ]; then
+    stage_tests ui "$ui_scheme" "$UI_CAP" ui "$dest" test
+  else
+    stage_build "$dest"
+    stage_tests tests "$SCHEME" "$UNIT_CAP" tests "$dest" test-without-building
+    if [ "$WITH_UI" = 1 ]; then stage_tests ui "$ui_scheme" "$UI_CAP" ui "$dest" test; fi
+  fi
+  say "ios-verify: PASS in ${SECONDS}s (logs and result bundles in $VDIR)"
+}
+
+# cmd_project_gate COMMAND: the project declared its own gate (gate_command in
+# ios-verify.conf), so the full gate is that command, run from the repository root
+# under the watchdog, with no project checks, lint rules or build of the plugin's
+# own. --ui still adds the UI scheme afterwards.
+cmd_project_gate() {
+  local command=$1 cap status dest ui_scheme
+  ui_scheme=$(conf_get ui_scheme)
+  if [ "$WITH_UI" = 1 ] && [ -z "$ui_scheme" ]; then die "--ui needs ui_scheme= in ios-verify.conf"; fi
+  mkdir -p "$VDIR"
+  arm_result
+  : >"$VDIR/summary.txt"
+  say "ios-verify: $(basename "$ROOT"), the project's gate_command from ios-verify.conf, plugin $(plugin_stamp)"
+  say_watchdog
+  NEEDS_LINT=0
+  NEEDS_XCODE=$WITH_UI
+  stage_preflight
+  stage_begin gate
+  cap=$((BUILD_CAP + UNIT_CAP))
+  cd "$ROOT" || exit 2
+  # A grace longer than the cap: a result marker the project's tools print mid-run
+  # must never end its gate early and be read as a pass.
+  # Rule: the project's gate sees this plugin's bin/ first on PATH. Reason: a gate
+  # script calls ios-verify itself, and the Stop hook's environment has no plugin
+  # bin/ on PATH (rehearsal 2026-12-05: status 127 blocked every turn). Accepted
+  # cost: a project's own ios-verify on PATH is shadowed by the plugin's.
+  PATH="$SELF_DIR:$PATH" watch_run "$cap" "$IDLE_SECONDS" "$((cap + IDLE_SECONDS + 1))" "$VDIR/gate.log" "$BASH" -c "$command"
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    stage_fail
+    say "    $(describe_ending), status $status"
+    tail -n 25 "$VDIR/gate.log" | cut -c1-300 | sed 's/^/    /'
+    say "    log: $VDIR/gate.log"
+    if [ "$WATCH_ENDING" = idle ] || [ "$WATCH_ENDING" = cap ]; then
+      say "ios-verify: TIMEOUT at gate after ${SECONDS}s"
+      exit 124
+    fi
+    fail_gate 1
+  fi
+  stage_ok "$command"
+  tail -n 5 "$VDIR/gate.log" | cut -c1-300 | sed 's/^/    /'
+  if [ "$WITH_UI" = 1 ]; then
+    resolve_project
+    ensure_build_settings
+    dest=$(destination_for test) || { stage_begin simulator; stage_fail; fail_gate 2; }
+    stage_tests ui "$ui_scheme" "$UI_CAP" ui "$dest" test
+  fi
+  say "ios-verify: PASS in ${SECONDS}s (the project's gate; log in $VDIR/gate.log)"
+}
+
+cmd_checks() {
+  mkdir -p "$VDIR"
+  if ! load_build_settings; then
+    show_problems "$VDIR/build-settings.err"
+    exit 1
+  fi
+  if check_device_family && check_entitlements && check_localization && check_development_language; then
+    say "checks: ok"
+  else
+    say "checks: FAILED"
+    exit 1
+  fi
+}
+
+cmd_lint() {
+  mkdir -p "$VDIR"
+  : >"$VDIR/summary.txt"
+  stage_preflight
+  stage_lint
+  say "lint: ok"
+}
+
+# baseline: record the SwiftLint violations of every Swift file once, so that only
+# new ones fail afterwards. `swiftlint --write-baseline` stores absolute
+# file:// paths (they match nowhere else and expose the home folder), so the
+# repository root is stripped and the file holds repository-relative paths.
+cmd_baseline() {
+  local real cfg_lint list out parts part merged="" needle content count
+  mkdir -p "$VDIR"
+  : >"$VDIR/summary.txt"
+  stage_preflight
+  real=$(cd "$ROOT" && pwd -P)
+  [ -f "$ROOT/.swiftlint.yml" ] || die "baseline: the project has no .swiftlint.yml, so swiftlint does not run and needs no baseline"
+  cfg_lint="$ROOT/.swiftlint.yml"
+  list="$VDIR/baseline-files.txt"
+  all_swift_files | sort -u | filter_lintable >"$list"
+  out=$(conf_get swiftlint_baseline .swiftlint.baseline.json)
+  case "$out" in
+    /*) ;;
+    *) out="$ROOT/$out" ;;
+  esac
+  # SwiftLint overwrites the baseline on every call, so each batch of files gets
+  # its own file and the batches are merged.
+  parts="$VDIR/baseline-parts"
+  rm -rf "$parts"
+  mkdir -p "$parts"
+  split -l 300 "$list" "$parts/batch."
+  cd "$real" || return 1
+  for part in "$parts"/batch.*; do
+    [ -f "$part" ] || continue
+    tr '\n' '\0' <"$part" | xargs -0 swiftlint lint --quiet --force-exclude --cache-path "$VDIR/swiftlint-cache" --config "$cfg_lint" \
+      --write-baseline "$part.json" >/dev/null 2>&1
+    [ -f "$part.json" ] || die "swiftlint wrote no baseline for $(basename "$part")"
+    content=$(cat "$part.json")
+    content=${content#\[}
+    content=${content%\]}
+    if [ -n "$content" ]; then
+      if [ -n "$merged" ]; then merged="$merged,$content"; else merged=$content; fi
+    fi
+  done
+  content="[$merged]"
+  needle=$(baseline_needle "$real")
+  # Checked before it replaces the file: a baseline with absolute paths would
+  # expose the home folder in a public repository's next commit.
+  printf '%s\n' "${content//"$needle"/}" >"$out.tmp"
+  if grep -q "file:" "$out.tmp"; then
+    rm -f "$out.tmp"
+    die "the baseline still holds absolute paths; ${out#"$ROOT"/} was left unchanged"
+  fi
+  mv "$out.tmp" "$out"
+  count=$(grep -o '"ruleIdentifier"' "$out" | grep -c .)
+  say "baseline: $count violation(s) in $(grep -c . "$list") file(s) written to ${out#"$ROOT"/} (repository-relative paths)"
+}
+
+# baseline_needle ROOT: the JSON text SwiftLint writes in front of a repository file.
+baseline_needle() {
+  local encoded=${1// /%20}
+  printf '%s' 'file:\/\/'"${encoded//\//\\/}"'\/'
+}
+
+cmd_run_sim() {
+  local dest udid app bundle name
+  dest=$(destination_for run) || exit 2
+  udid=$(udid_of_destination "$dest")
+  mkdir -p "$VDIR"
+  load_build_settings || { show_problems "$VDIR/build-settings.err"; exit 1; }
+  # The scheme's app target: the product named like the scheme, else the first app.
+  app=$(printf '%s\n' "$BUILD_SETTINGS_TSV" | awk -F'|' -v s="$SCHEME" '
+    $2 ~ /product-type\.application$/ && $8 == "Debug" { if ($1 == s) { print; exit } if (first == "") first = $0 }
+    END { if (first != "") print first }' | head -n 1)
+  bundle=$(printf '%s' "$app" | cut -d'|' -f6)
+  name=$(printf '%s' "$app" | cut -d'|' -f9)
+  [ -n "$bundle" ] && [ -n "$name" ] || { say "run-sim: no app target found for scheme $SCHEME"; exit 1; }
+  stage_begin build
+  run_xcb "$BUILD_CAP" "$VDIR/run-build.log" \
+    "${XB_CONTAINER[@]}" -scheme "$SCHEME" -destination "$dest" "${XB_FLAGS_COMMON[@]}" \
+    -derivedDataPath "$DERIVED" build || exit 1
+  # Debug builds for the simulator land in Build/Products/Debug-iphonesimulator.
+  app="$DERIVED/Build/Products/Debug-iphonesimulator/$name"
+  [ -d "$app" ] || { say "run-sim: built app not found at $app"; exit 1; }
+  if [ "$(sim_state "$udid")" != Booted ]; then xcrun simctl boot "$udid" || exit 1; fi
+  xcrun simctl install "$udid" "$app" || exit 1
+  # Arguments after -- replace run_args, the project's fixture launch arguments.
+  if [ $# -eq 0 ]; then
+    set -f # run_args is a word list: split it, never glob it
+    # shellcheck disable=SC2046
+    set -- $(conf_get run_args)
+    set +f
+  fi
+  xcrun simctl launch --terminate-running-process "$udid" "$bundle" "$@" || exit 1
+  say "run-sim: $bundle running on $udid (show it with: open -a Simulator)"
+}
+
+main() {
+  local sub=gate role=test project_gate
+  case "${1-}" in
+    -h | --help | help) usage; exit 0 ;;
+    checks | lint | baseline | destination | run-sim | cleanup | result | watch) sub=$1; shift ;;
+    lint-hook)
+      cmd_lint_hook
+      exit $?
+      ;;
+    session-start)
+      cmd_session_start
+      exit 0
+      ;;
+    output-dir)
+      init_root
+      say "$OUT_DIR"
+      exit 0
+      ;;
+  esac
+  init_root
+  if [ "$sub" = watch ]; then
+    cmd_watch "$@"
+    exit $?
+  fi
+  if [ "$sub" = cleanup ]; then
+    cmd_cleanup
+    exit $?
+  fi
+  case "$sub" in gate | destination | run-sim) prune_state; register_root ;; esac
+  if [ "$sub" = destination ] && [ "${1-}" = run ]; then
+    role=run
+    shift
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) ALL_FILES=1; shift ;;
+      --base) BASE_REF=${2:?--base needs a ref}; shift 2 ;;
+      --fix) FIX=1; shift ;;
+      --ui) WITH_UI=1; shift ;;
+      --only-testing) ONLY_TESTING+=("${2:?--only-testing needs a test identifier}"); shift 2 ;;
+      --committed) COMMITTED=1; shift ;;
+      --) shift; break ;;
+      *) die "unknown argument $1 (try: ios-verify help)" ;;
+    esac
+  done
+  if [ "$sub" = lint ]; then
+    NEEDS_XCODE=0
+    cmd_lint
+    exit $?
+  fi
+  if [ "$sub" = result ]; then
+    if [ "$ALL_FILES" = 1 ] || [ -n "$BASE_REF" ] || [ "$FIX" = 1 ] || [ "$WITH_UI" = 1 ] || [ "${#ONLY_TESTING[@]}" -gt 0 ]; then
+      die "result takes only --committed"
+    fi
+    cmd_result
+    exit $?
+  fi
+  if [ "$COMMITTED" = 1 ]; then die "--committed belongs to: ios-verify result --committed"; fi
+  if [ "$sub" = baseline ]; then
+    NEEDS_XCODE=0
+    cmd_baseline
+    exit $?
+  fi
+  project_gate=$(conf_get gate_command)
+  if [ "$sub" = gate ] && [ -n "$project_gate" ] && [ "${#ONLY_TESTING[@]}" -eq 0 ]; then
+    # These flags shape the plugin's own lint, which the project's gate replaces.
+    if [ "$ALL_FILES" = 1 ] || [ -n "$BASE_REF" ] || [ "$FIX" = 1 ]; then
+      die "--all, --base and --fix shape the plugin's lint, which gate_command in ios-verify.conf replaces; drop them, or run ios-verify lint"
+    fi
+    cmd_project_gate "$project_gate"
+    exit $?
+  fi
+  resolve_project
+  case "$sub" in
+    gate) cmd_gate ;;
+    checks) cmd_checks ;;
+    destination) destination_for "$role" || exit 1; echo ;;
+    run-sim) cmd_run_sim "$@" ;;
+  esac
+}
+
+main "$@"

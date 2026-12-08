@@ -1,0 +1,75 @@
+{
+  "description": "Tells Claude the project's output folder at session start (plans, logs and review files go there, never in the project). Lints each Swift file Claude writes or edits with the project's own swift-format and SwiftLint configs and baseline, in a project attached to ios-verify; a violation goes back to Claude at once, and a missing SwiftLint is named to the owner with its install. At the end of a turn in an iOS project where Swift changed since the last green gate, runs the gate itself and blocks while it is red (three blocks in a row, then the turn ends with \"gate red: not done\" for the owner); during an /ios-dev:implement run also requires its feature records. Keeps the ios-dev:implementer subagent off the tests: refuses its edit of a test file, and the end of its work while a test differs from when it started. A no-op everywhere else.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ios-verify\" session-start",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/sdd-run\" test-guard",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": "^ios-dev:implementer$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/sdd-run\" test-guard",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "^ios-dev:implementer$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/sdd-run\" test-guard",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ios-verify\" lint-hook",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/sdd-run\" stop-hook",
+            "timeout": 1200
+          }
+        ]
+      }
+    ]
+  }
+}

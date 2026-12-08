@@ -1,0 +1,15 @@
+{
+  "name": "ios-dev-plugin",
+  "owner": {
+    "name": "ios-dev-plugin maintainers"
+  },
+  "description": "Claude Code plugin for iOS development: ios-dev.",
+  "plugins": [
+    {
+      "name": "ios-dev",
+      "version": "0.11.2",
+      "source": "./plugins/ios-dev",
+      "description": "Spec-driven iOS development: a plan on Opus, test-first implementation by supervised subagents on per-group models, the ios-verify gate run by a Stop hook, an independent Opus reviewer, per-task feedback and release. Writes only to one output folder outside the project."
+    }
+  ]
+}

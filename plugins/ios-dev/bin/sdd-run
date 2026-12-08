@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""The run record of /ios-dev:implement and its Stop hook.
+
+  sdd-run start <feature>     mark an implement run active in this repository
+  sdd-run gate -- <command>   run the full gate, record its exit code and the tree
+  sdd-run stop "<reason>"     end the run without a pass (three failed repairs)
+  sdd-run end                 end the run after the report; refuses while a feature
+                              record is missing (see missing_records)
+  sdd-run count <event> [n]   add review findings (review-high|medium|low) to the
+                              run's feedback counters
+  sdd-run status              print the run state
+
+A run that ends or stops adds a dated entry at the top of <output>/feedback.md:
+the guard events it counted (Stop-hook blocks and releases, red gates, gate
+timeouts, lint findings, review findings) and each plan group's `Ran:` marks.
+Counts only: no code, names or paths.
+  sdd-run metrics [--since R] the fix share of the commits and the escaped defects
+  sdd-run stop-hook           the Stop hook (reads the hook input on stdin)
+  sdd-run test-guard          keeps ios-dev:implementer off the tests (hook input on stdin)
+
+The state lives in the worktree's output folder (<output>/run/, where <output> is
+what `ios-verify output-dir` prints), never in the project or its .git folder, so a
+repository or worktree without a run is untouched. The feature records are read
+from <output>/specs/<feature>/. Pass evidence is the recorded exit code of the gate
+command, never its log text. Standard library only.
+"""
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ESCAPE = 'sdd-run stop "<reason>"'
+
+
+def git(args, cwd, env=None):
+    result = subprocess.run(["git"] + args, cwd=cwd, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            universal_newlines=True)
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+IOS_VERIFY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ios-verify")
+
+
+def output_dir(cwd):
+    """The worktree's output folder, from ios-verify, so both scripts agree on it."""
+    top = git(["rev-parse", "--show-toplevel"], cwd)
+    if top is None:
+        return None
+    result = subprocess.run([IOS_VERIFY, "output-dir"], cwd=top, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, universal_newlines=True)
+    path = result.stdout.strip()
+    return path if result.returncode == 0 and path else None
+
+
+def state_dir(cwd):
+    out = output_dir(cwd)
+    return os.path.join(out, "run") if out else None
+
+
+def read_json(path):
+    try:
+        with open(path) as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
+        json.dump(value, handle)
+
+
+def tree_fingerprint(cwd):
+    """The tree of every tracked and untracked, non-ignored file outside specs/.
+
+    Commits do not change it, and neither do plan ticks or review lows under
+    specs/; any code edit after the gate does.
+    """
+    top = git(["rev-parse", "--show-toplevel"], cwd)
+    if top is None:
+        return None
+    out = output_dir(cwd)
+    if out is None:
+        return None
+    scratch_base = os.path.join(out, "run", "tmp")
+    os.makedirs(scratch_base, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch_base) as scratch:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(scratch, "index"))
+        if git(["add", "-A", "--", ".", ":(exclude)specs"], top, env) is None:
+            return None
+        return git(["write-tree"], top, env)
+
+
+def require_state(cwd):
+    directory = state_dir(cwd)
+    if directory is None:
+        sys.stderr.write("sdd-run: not inside a git repository\n")
+        sys.exit(2)
+    return directory
+
+
+# The guard events a run counts for its feedback entry. Rule: only these names and
+# whole numbers reach <output>/feedback.md. Reason: the file is meant to leave the
+# machine as feedback, so it carries no code, names or paths. Accepted cost: what
+# happened is told only in counts; the stop reason and the feature stay out.
+EVENTS = ("stop-block", "stop-release", "gate-red", "gate-timeout")
+REPORTED = ("review-high", "review-medium", "review-low")
+LINT_FINDINGS = "lint-findings.log"  # one line per lint-hook violation, from ios-verify
+MODELS = ("haiku", "sonnet", "opus", "fable", "inherit")
+
+
+def bump(directory, event, amount=1):
+    path = os.path.join(directory, "events.json")
+    events = read_json(path) or {}
+    events[event] = events.get(event, 0) + amount
+    write_json(path, events)
+
+
+def file_evidence(out, feature):
+    """Moves the last feature's test evidence from verify/ to its specs/<feature>/verify/.
+
+    Rule: only when another feature starts. Reason: `ios-verify cleanup` keeps it, and
+    old snapshots would show as test edits of the new feature; a rework of the same
+    feature still needs it in place. baseline.log stays: the new plan took it.
+    Accepted cost: going back to the first feature starts with no snapshots.
+    """
+    verify = os.path.join(out, "verify")
+    last = read_json(os.path.join(verify, "feature")) or ""
+    if last and last != feature and os.path.isdir(os.path.join(out, "specs", last)):
+        target, number = os.path.join(out, "specs", last, "verify"), 1
+        while os.path.exists(target):
+            number += 1
+            target = os.path.join(out, "specs", last, "verify-%d" % number)
+        for name in sorted(os.listdir(verify)):
+            if (name in ("authored", "authored-edits.log", "baseline-failures.txt")
+                    or re.match(r"red-g.*\.log$", name)):
+                os.makedirs(target, exist_ok=True)
+                shutil.move(os.path.join(verify, name), os.path.join(target, name))
+    write_json(os.path.join(verify, "feature"), feature)
+
+
+def command_start(cwd, args):
+    directory = require_state(cwd)
+    file_evidence(os.path.dirname(directory), args[0] if args else "")
+    write_json(os.path.join(directory, "run.json"),
+               {"state": "active", "feature": args[0] if args else "", "started": time.time()})
+    for name in ("gate.json", "events.json", LINT_FINDINGS):
+        try:
+            os.remove(os.path.join(directory, name))
+        except OSError:
+            pass
+    print("implement run active")
+
+
+def command_count(cwd, args):
+    """Adds review findings to the run's feedback counters: sdd-run count <event> [n]."""
+    event = args[0] if args else ""
+    amount = args[1] if len(args) > 1 else "1"
+    if event not in REPORTED or not amount.isdigit():
+        sys.stderr.write("usage: sdd-run count <%s> [n]\n" % "|".join(REPORTED))
+        sys.exit(2)
+    bump(require_state(cwd), event, int(amount))
+
+
+def feedback_entry(cwd, directory, run, how):
+    """The run's feedback entry: counts and group marks only, see EVENTS."""
+    events = read_json(os.path.join(directory, "events.json")) or {}
+    try:
+        with open(os.path.join(directory, LINT_FINDINGS)) as handle:
+            lint = sum(1 for line in handle if line.strip())
+    except OSError:
+        lint = 0
+    lines = ["## %s, %s" % (time.strftime("%Y-%m-%d %H:%M"), how),
+             "- Stop hook: blocks: %d, releases: %d" % (events.get("stop-block", 0),
+                                                       events.get("stop-release", 0)),
+             "- Gate: red gates: %d, gate timeouts: %d" % (events.get("gate-red", 0),
+                                                           events.get("gate-timeout", 0)),
+             "- Lint findings: %d" % lint,
+             "- Review findings: high %d, medium %d, low %d" % tuple(
+                 events.get(name, 0) for name in REPORTED)]
+    out, feature = output_dir(cwd), (run or {}).get("feature") or ""
+    plan = ""
+    if out and feature:
+        try:
+            with open(os.path.join(out, "specs", feature, "plan.md")) as handle:
+                plan = handle.read()
+        except OSError:
+            pass
+    group = "?"
+    for line in plan.splitlines():
+        heading = re.match(r"^## Group (\d+)\b", line)
+        if heading:
+            group = heading.group(1)
+        ran = re.match(r"^Ran: *(\w+), *returns: *(\d+), *takeover: *(yes|no)\b", line)
+        if ran:
+            model = ran.group(1) if ran.group(1) in MODELS else "other"
+            lines.append("- Group %s: %s, returns %s, takeover %s"
+                         % (group, model, ran.group(2), ran.group(3)))
+    return "\n".join(lines) + "\n"
+
+
+FEEDBACK_HEAD = ("# ios-dev feedback\n\nOne entry per finished implement run, newest first. "
+                 "Counts only: no code, names or paths.\n\n")
+
+
+def write_feedback(cwd, directory, run, how):
+    path = os.path.join(os.path.dirname(directory), "feedback.md")
+    try:
+        with open(path) as handle:
+            old = handle.read()
+    except OSError:
+        old = ""
+    if old.startswith(FEEDBACK_HEAD):
+        old = old[len(FEEDBACK_HEAD):]
+    with open(path, "w") as handle:
+        handle.write(FEEDBACK_HEAD + feedback_entry(cwd, directory, run, how) +
+                     ("\n" + old if old else ""))
+
+
+GATE_LOCK_HELD = "IOS_DEV_GATE_LOCK_HELD"
+
+
+def gate_lock(directory, seconds=None):
+    """Waits for the worktree's gate lock; the open file holds it. None after `seconds`.
+
+    Rule: one full gate at a time per worktree, the Stop hook's included. Reason: two
+    gates share one simulator and kill each other's test runner, a false red (Q-89).
+    Accepted cost: a hung command under `sdd-run gate` holds up the next gate.
+    """
+    os.makedirs(directory, exist_ok=True)
+    handle = open(os.path.join(directory, "gate.lock"), "w")
+    if os.environ.get(GATE_LOCK_HELD) == directory:
+        return handle  # called from inside the gate that holds the lock
+    deadline = None if seconds is None else time.time() + seconds
+    told = False
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except BlockingIOError:
+            if deadline is not None and time.time() >= deadline:
+                handle.close()
+                return None
+            if deadline is None and not told:
+                sys.stderr.write("sdd-run: waiting for the gate that already runs here\n")
+                told = True
+            time.sleep(0.2)
+
+
+def command_gate(cwd, args):
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not args:
+        sys.stderr.write("usage: sdd-run gate -- <gate command>\n")
+        sys.exit(2)
+    directory = require_state(cwd)
+    with gate_lock(directory):
+        status = subprocess.call(args, cwd=cwd, env=dict(os.environ, **{GATE_LOCK_HELD: directory}))
+        write_json(os.path.join(directory, "gate.json"),
+                   {"exit": status, "tree": tree_fingerprint(cwd),
+                    "command": " ".join(args), "finished": time.time()})
+    count_gate(directory, status)
+    sys.exit(status)
+
+
+def count_gate(directory, status):
+    if status != 0:
+        bump(directory, "gate-red")
+    if status == 124:
+        bump(directory, "gate-timeout")
+
+
+def command_stop(cwd, args):
+    reason = " ".join(args).strip()
+    if not reason:
+        sys.stderr.write('sdd-run: stop needs a reason: sdd-run stop "<reason>"\n')
+        sys.exit(2)
+    directory = require_state(cwd)
+    run = read_json(os.path.join(directory, "run.json")) or {}
+    if run.get("state") == "active":
+        write_feedback(cwd, directory, run, "run stopped")
+        run["stopped_tree"] = tree_fingerprint(cwd)
+    run["state"] = "stopped: " + reason
+    write_json(os.path.join(directory, "run.json"), run)
+    print(run["state"])
+
+
+def plan_field(plan_text, name):
+    match = re.search(r"^%s:[ \t]*(.+?)[ \t]*$" % re.escape(name), plan_text, re.M)
+    return match.group(1) if match else None
+
+
+def missing_records(cwd, run):
+    """The feature records a finished run must leave, as a list of what is missing.
+
+    <output>/specs/<feature>/decisions.md holds at least one decision (`## D-1 ...`);
+    <output>/specs/<feature>/retro.md holds 1 to 3 rule proposals (`- R-1 ...`); the
+    plan names its requirements layer (`Requirements layer: <path>` or `none ...`),
+    a path in the project, and that path changed since the plan's Base (committed or
+    not).
+    """
+    top = git(["rev-parse", "--show-toplevel"], cwd)
+    out = output_dir(cwd)
+    feature = (run or {}).get("feature") or ""
+    if top is None or out is None or not feature:
+        return []
+    folder = os.path.join(out, "specs", feature)
+    missing = []
+
+    def read(name):
+        try:
+            with open(os.path.join(folder, name)) as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    decisions = read("decisions.md")
+    if decisions is None:
+        missing.append("%s/decisions.md (the decision log: ## D-1 <decision>, alternatives, "
+                       "the code fact, the rollback point)" % folder)
+    elif not re.search(r"^## D-\d+", decisions, re.M):
+        missing.append("%s/decisions.md has no decision (## D-1 ...)" % folder)
+    retro = read("retro.md")
+    proposals = len(re.findall(r"^- R-\d+", retro or "", re.M))
+    if retro is None:
+        missing.append("%s/retro.md (the retro: metrics and 1 to 3 rule proposals - R-1 ...)" % folder)
+    elif not 1 <= proposals <= 3:
+        missing.append("%s/retro.md needs 1 to 3 proposals (- R-1 ...), has %d" % (folder, proposals))
+    plan = read("plan.md") or ""
+    layer = plan_field(plan, "Requirements layer")
+    if layer is None:
+        missing.append("%s/plan.md has no 'Requirements layer:' line (the path, or none)" % folder)
+    elif not layer.lower().startswith("none"):
+        path = layer.split()[0].strip("`")
+        base_field = plan_field(plan, "Base")
+        base = base_field.split()[0].strip("`") if base_field else None
+        if base is None:
+            missing.append("%s/plan.md has no 'Base:' line to compare the requirements layer with" % folder)
+            return missing
+        changed = git(["diff", "--name-only", base, "--", path], top)
+        untracked = git(["ls-files", "--others", "--exclude-standard", "--", path], top)
+        if not changed and not untracked:
+            missing.append("the requirements layer %s has not changed since Base: fold the "
+                           "feature's requirements into it" % path)
+    return missing
+
+
+def command_end(cwd, _args):
+    directory = require_state(cwd)
+    run = read_json(os.path.join(directory, "run.json"))
+    if run is not None and run.get("state", "active") == "active":
+        missing = missing_records(cwd, run)
+        if missing:
+            sys.stderr.write("sdd-run: the run cannot end yet, missing:\n- " +
+                             "\n- ".join(missing) + "\n")
+            sys.exit(1)
+        write_feedback(cwd, directory, run, "run ended")
+    for name in ("run.json", "gate.json"):
+        try:
+            os.remove(os.path.join(directory, name))
+        except OSError:
+            pass
+    print("implement run ended")
+
+
+def command_status(cwd, _args):
+    directory = require_state(cwd)
+    run = read_json(os.path.join(directory, "run.json"))
+    if run is None:
+        print("no active run")
+        return
+    gate = read_json(os.path.join(directory, "gate.json"))
+    print(run.get("state", "active"))
+    print("gate: " + (json.dumps(gate) if gate else "none"))
+
+
+def open_tasks(cwd, run):
+    """Whether the run's plan still has an unticked task (`- [ ] T001 ...`)."""
+    out, feature = output_dir(cwd), run.get("feature") or ""
+    if not out or not feature:
+        return False
+    try:
+        with open(os.path.join(out, "specs", feature, "plan.md")) as handle:
+            return re.search(r"^\s*- \[ \] T\d+", handle.read(), re.M) is not None
+    except OSError:
+        return False
+
+
+def missing_evidence(cwd):
+    """None when the stop may proceed, else what is missing."""
+    directory = state_dir(cwd)
+    if directory is None:
+        return None
+    run = read_json(os.path.join(directory, "run.json"))
+    if run is None or run.get("state", "active") != "active":
+        return None
+    gate = read_json(os.path.join(directory, "gate.json"))
+    if gate is None:
+        return "no full gate has run in this implement run."
+    if gate.get("exit") != 0:
+        return "the last full gate (%s) failed with exit %s." % (gate.get("command"), gate.get("exit"))
+    if gate.get("tree") != tree_fingerprint(cwd):
+        return "the code changed since the last passing gate."
+    # The records describe a finished feature; `sdd-run end` still asks for them.
+    missing = [] if open_tasks(cwd, run) else missing_records(cwd, run)
+    if missing:
+        return "the gate passed, but the feature records are missing: " + "; ".join(missing) + "."
+    return None
+
+
+STOP_BLOCK_LIMIT = 3
+# The same roots ios-verify attaches to (attached_root): a Swift package alone is not
+# one, since ios-verify cannot build it.
+PROJECT_MARKERS = ("project.yml", "ios-verify.conf")
+STOP_GATE_LIMIT_MAX = 1100  # under the hook's 1200 s timeout, with room for git
+# ios-verify words that make a run something other than the full gate.
+NOT_FULL_GATE = ("--only-testing", "lint", "baseline", "checks", "destination", "run-sim",
+                 "watch", "result", "cleanup", "lint-hook", "output-dir", "session-start")
+
+
+def ios_project(top):
+    """An Xcode project, workspace, XcodeGen spec or ios-verify config at the root."""
+    try:
+        names = os.listdir(top)
+    except OSError:
+        return False
+    return any(name.endswith((".xcodeproj", ".xcworkspace")) or name in PROJECT_MARKERS
+               for name in names)
+
+
+def run_active(directory):
+    run = read_json(os.path.join(directory, "run.json"))
+    return run is not None and run.get("state", "active") == "active"
+
+
+# A gate or test run as a command of the line, not as a word in a log's path.
+GATE_COMMAND = re.compile(r"sdd-run\W+gate\b|(^|[;&|(\n])\s*(\w+=\S*\s+)*(\S*/)?(ios-verify|xcodebuild)(\s|$)")
+
+
+def waiting_for_work(event):
+    """Whether the turn only pauses for a subagent or a gate that will wake the session.
+
+    Rule: such a pause is neither gated nor blocked. Reason: the hook's gate raced the
+    subagent's test runs on the same simulator and blocked turns with nothing to fix
+    (Q-90). Accepted cost: the tree is gated at the stop after that work ends; other
+    background commands (a log tail, a server) never end and do not count.
+    """
+    for task in event.get("background_tasks") or []:
+        if task.get("status", "running") != "running":
+            continue
+        if task.get("type") == "subagent":
+            return True
+        if task.get("type") == "shell" and GATE_COMMAND.search(task.get("command") or ""):
+            return True
+    return False
+
+
+def stop_gate_limit():
+    return min(float(os.environ.get("IOS_DEV_STOP_GATE_SECONDS", "1080")), STOP_GATE_LIMIT_MAX)
+
+
+def run_stop_gate(top, directory, limit):
+    """Runs the gate under a watchdog; returns its exit code (124 on the limit) and log.
+
+    Rule: a gate stopped at the limit is 124, never a pass.
+    Reason: a hung xcodebuild must not let "done" through (the watchdog's rule).
+    Accepted cost: a slow but healthy gate past the limit blocks the turn until the
+    owner raises IOS_DEV_STOP_GATE_SECONDS.
+    """
+    log = os.path.join(directory, "stop-gate.log")
+    command = os.environ.get("IOS_DEV_STOP_GATE_CMD")
+    args = ["/bin/sh", "-c", command] if command else [IOS_VERIFY]
+    with open(log, "w") as handle:
+        process = subprocess.Popen(args, cwd=top, stdout=handle, stderr=subprocess.STDOUT,
+                                   start_new_session=True,
+                                   env=dict(os.environ, **{GATE_LOCK_HELD: directory}))
+        try:
+            return process.wait(timeout=limit), log
+        except subprocess.TimeoutExpired:
+            # Rule: the whole process group gets SIGKILL after the grace, whether or
+            # not the leader left on SIGTERM. Reason: xcodebuild children and test
+            # runners may ignore SIGTERM and outlive the hook on a work Mac.
+            # Accepted cost: no clean shutdown for a child still running after 5 s.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            handle.write("\nios-dev: the Stop hook stopped the gate at its %ds limit\n" % limit)
+            return 124, log
+
+
+def tail(path, lines=15):
+    try:
+        with open(path, errors="replace") as handle:
+            return "".join(handle.readlines()[-lines:]).rstrip()
+    except OSError:
+        return ""
+
+
+def full_gate(command):
+    """The Stop hook's own run, or a full `ios-verify` gate through `sdd-run gate`.
+
+    Rule: no other recorded command stands in for the hook's gate. Reason: a focused
+    run, `swift build` or `true` recorded green would switch the guard off for that
+    tree. Accepted cost: a project gate run as another command is gated once more by
+    the hook.
+    """
+    if command == "Stop hook gate":
+        return True
+    words = command.split()
+    return (bool(words) and os.path.basename(words[0]) == "ios-verify"
+            and not any(word in NOT_FULL_GATE for word in words[1:]))
+
+
+def stop_gate(top, lock=None, limit=None):
+    """The Stop hook's own gate in an iOS project: None to go on, else exits.
+
+    It runs the gate when a Swift file changed since the last green gate (or, during
+    an implement run, when no gate passed on the current tree), so the guard holds
+    with the Bash tool denied. A red tree is gated once; later stops reuse its result.
+    With another gate running it waits for that one and looks again, inside one limit.
+    """
+    directory = state_dir(top)
+    now = tree_fingerprint(top)
+    if directory is None or now is None:
+        return
+    gate_path = os.path.join(directory, "gate.json")
+    green_path = os.path.join(directory, "green.json")
+    blocks_path = os.path.join(directory, "stop-blocks.json")
+    gate = read_json(gate_path)
+    if gate and not full_gate(gate.get("command", "")):
+        gate = None
+    if gate and gate.get("exit") == 0 and gate.get("tree") == now:
+        write_json(blocks_path, {"count": 0})
+        return
+    green = read_json(green_path) or {}
+    since = green.get("tree") or git(["rev-parse", "HEAD^{tree}"], top)
+    changed = git(["diff", "--name-only", since, now, "--", "*.swift"], top) if since else "?"
+    if not changed and not run_active(directory):
+        return
+    # Rule: the tree a run was stopped on is not gated; the owner sees the reason
+    # instead. Reason: `sdd-run stop` already reports a red or unfinished tree (Q-90).
+    # Accepted cost: that turn ends with no gate; any later edit is gated again.
+    run = read_json(os.path.join(directory, "run.json")) or {}
+    if run.get("state", "active") != "active" and run.get("stopped_tree") == now:
+        print(json.dumps({"systemMessage": "ios-dev: not done: the implement run was %s. "
+                          "The gate was not run on this tree."
+                          % run["state"]}))
+        write_json(blocks_path, {"count": 0})
+        return
+    log, running = os.path.join(directory, "stop-gate.log"), False
+    if gate and gate.get("tree") == now:
+        status = gate.get("exit")
+    elif lock is None:
+        started, limit = time.time(), stop_gate_limit()
+        lock = gate_lock(directory, limit)
+        if lock:
+            with lock:
+                return stop_gate(top, lock, max(limit - (time.time() - started), 1))
+        status, running = 124, True
+    else:
+        status, log = run_stop_gate(top, directory, limit)
+        write_json(gate_path, {"exit": status, "tree": now, "command": "Stop hook gate",
+                               "finished": time.time()})
+        count_gate(directory, status)
+    if status == 0:
+        write_json(green_path, {"tree": now})
+        write_json(blocks_path, {"count": 0})
+        return
+    count = (read_json(blocks_path) or {}).get("count", 0) + 1
+    verdict = "gate timed out: not done" if status == 124 else "gate red: not done"
+    if running:
+        verdict = "another gate is still running: not done"
+    if count > STOP_BLOCK_LIMIT:
+        write_json(blocks_path, {"count": 0})
+        bump(directory, "stop-release")
+        print(json.dumps({"systemMessage": "ios-dev: %s. The Stop hook blocked %d stops in a row "
+                          "and let this one through; the gate is still failing (exit %s). "
+                          "Log: %s" % (verdict, STOP_BLOCK_LIMIT, status, log)}))
+        sys.exit(0)
+    write_json(blocks_path, {"count": count})
+    bump(directory, "stop-block")
+    if running:
+        sys.stderr.write("ios-dev: %s. The Stop hook waited for it and ran no gate of its own. Let "
+                         "it finish or stop it (block %d of %d).\n" % (verdict, count, STOP_BLOCK_LIMIT))
+        sys.exit(2)
+    sys.stderr.write("ios-dev: %s (exit %s). The Stop hook ran the project's gate because "
+                     "Swift changed since the last green gate. Last lines:\n%s\nLog: %s\n"
+                     "Fix the cause; the hook runs the gate again at the next stop "
+                     "(block %d of %d).\n" % (verdict, status, tail(log), log, count,
+                                              STOP_BLOCK_LIMIT))
+    sys.exit(2)
+
+
+def command_stop_hook(cwd, args):
+    """Fails closed: an error blocks the stop once, then lets it through with a
+    message for the owner, so a broken setting neither passes "done" in silence (exit
+    1 is a non-blocking hook error) nor loops."""
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        return
+    try:
+        stop_hook(event)
+    except SystemExit:
+        raise
+    except Exception as error:  # noqa: BLE001 - every failure must fail closed
+        reason = "ios-dev: Stop hook error (%s: %s); the gate did not run: not done." % (
+            type(error).__name__, error)
+        if event.get("stop_hook_active"):
+            print(json.dumps({"systemMessage": reason}))
+            sys.exit(0)
+        sys.stderr.write(reason + " Fix the cause or tell the owner.\n")
+        sys.exit(2)
+
+
+def stop_hook(event):
+    cwd = event.get("cwd") or os.getcwd()
+    if not os.path.isdir(cwd):
+        return
+    if waiting_for_work(event):
+        return
+    top = git(["rev-parse", "--show-toplevel"], cwd)
+    if top and ios_project(top):
+        stop_gate(top)
+    missing = missing_evidence(cwd)
+    if missing is None:
+        return
+    if missing.startswith("the gate passed"):
+        message = "ios-dev: an implement run is active and " + missing + " Write them, then report."
+    else:
+        message = ("ios-dev: an implement run is active and " + missing +
+                   " Run the full gate through `sdd-run gate -- <gate command>` and finish"
+                   " after it passes.")
+    if event.get("stop_hook_active"):
+        message += (" If three repairs have failed, end the run with `" + ESCAPE +
+                    "` and report the evidence.")
+    else:
+        message += " After three failed repairs: `" + ESCAPE + "`."
+    sys.stderr.write(message + "\n")
+    sys.exit(2)
+
+
+IMPLEMENTER = "ios-dev:implementer"
+
+
+def is_test(out, path):
+    """A path in the repository that holds a test: in a folder named `...Tests`, a file
+    named `...Tests.swift`, or one the test author wrote (it has a snapshot)."""
+    folders, name = os.path.split(path)
+    return (any(re.search(r"(^t|T)ests$", folder) for folder in folders.split(os.sep))
+            or name.endswith("Tests.swift")
+            or bool(out) and os.path.isfile(os.path.join(out, "verify", "authored", path)))
+
+
+def command_test_guard(_cwd, _args):
+    """Keeps the ios-dev:implementer subagent off the tests.
+
+    Rule: its Edit or Write on a test file is refused, and its work cannot end while a
+    test differs from the tree it started on. Reason: the tests are the specification;
+    an implementer that can edit them can pass by weakening them. The tree comparison
+    covers shell commands, which no pattern on their text can. Accepted cost: a
+    production folder named `...Tests` is refused too (the supervising session takes
+    that edit), and a test someone else edits meanwhile is reported as changed.
+    """
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        return
+    if event.get("agent_type") != IMPLEMENTER:
+        return
+    cwd, kind = event.get("cwd") or os.getcwd(), event.get("hook_event_name")
+    if kind == "PreToolUse":
+        target = (event.get("tool_input") or {}).get("file_path")
+        if not target:
+            return
+        target = os.path.realpath(os.path.join(cwd, target))
+        folder = os.path.dirname(target)
+        while not os.path.isdir(folder):
+            folder = os.path.dirname(folder)
+        top = git(["rev-parse", "--show-toplevel"], folder)
+        path = os.path.relpath(target, os.path.realpath(top)) if top else None
+        if path and is_test(output_dir(top), path):
+            sys.stderr.write("ios-dev: the implementer never changes a test, and %s is one. Make "
+                             "your code pass it; if the test looks wrong, stop and report the "
+                             "test, the spec line and why.\n" % path)
+            sys.exit(2)
+        return
+    top, directory = git(["rev-parse", "--show-toplevel"], cwd), state_dir(cwd)
+    if top is None or directory is None:
+        return
+    note = os.path.join(directory, "test-guard-%s.json"
+                        % re.sub(r"\W", "_", event.get("agent_id") or ""))
+    now = tree_fingerprint(top)
+    if kind == "SubagentStart":
+        write_json(note, {"tree": now})
+        return
+    before = (read_json(note) or {}).get("tree")
+    if kind != "SubagentStop" or not before or not now:
+        return
+
+    def changed(kinds):
+        names = git(["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only",
+                     "--diff-filter=" + kinds, before, now], top) or ""
+        return [name for name in names.splitlines() if is_test(os.path.dirname(directory), name)]
+
+    edited, added = changed("MDT"), changed("A")
+    if edited or added:
+        message = "ios-dev: the implementer changed tests: " + ", ".join(edited + added)
+        if not event.get("stop_hook_active"):
+            message += (". Undo your own change there, from %s; if you or a command you ran did "
+                        "not make it, leave the file and report it:\n" % top)
+            if edited:
+                message += "  git restore --source=%s -- %s\n" % (
+                    before, " ".join(shlex.quote(name) for name in edited))
+            if added:
+                message += "  delete the new files: %s\n" % ", ".join(added)
+            sys.stderr.write(message + "Then make your code pass the tests as they were, or report "
+                             "the test that looks wrong.\n")
+            sys.exit(2)
+        print(json.dumps({"systemMessage": message + " and did not undo it."}))
+    os.remove(note)
+
+
+TYPED = re.compile(r"^(\w+)(\([^)]*\))?!?: ")
+
+
+def command_metrics(cwd, args):
+    """The fix share: commits of type fix among the Conventional Commits (merges and
+    untyped subjects are not counted), and the escaped defects the owner reported."""
+    since = None
+    if args[:1] == ["--since"] and len(args) > 1:
+        since = args[1]
+    top = git(["rev-parse", "--show-toplevel"], cwd)
+    if top is None:
+        sys.stderr.write("sdd-run: not inside a git repository\n")
+        sys.exit(2)
+    revision = ["%s..HEAD" % since] if since else ["HEAD"]
+    log = git(["log", "--no-merges", "--format=%s"] + revision, top)
+    if log is None:
+        sys.stderr.write("sdd-run: cannot read the history%s\n" % (" since " + since if since else ""))
+        sys.exit(2)
+    types = [m.group(1) for m in (TYPED.match(line) for line in log.splitlines()) if m]
+    fixes = types.count("fix")
+    share = 100.0 * fixes / len(types) if types else 0.0
+    print("fix share: %d of %d typed commits (%.1f%%)%s"
+          % (fixes, len(types), share, " since " + since if since else ""))
+    path = os.path.join(top, "docs", "escaped-defects.md")
+    try:
+        with open(path) as handle:
+            count = len(re.findall(r"^#+ *ED-\d+", handle.read(), re.M))
+        print("escaped defects: %d (docs/escaped-defects.md)" % count)
+    except OSError:
+        print("escaped defects: 0 (no docs/escaped-defects.md)")
+
+
+COMMANDS = {"start": command_start, "gate": command_gate, "stop": command_stop,
+            "end": command_end, "status": command_status, "stop-hook": command_stop_hook,
+            "metrics": command_metrics, "count": command_count,
+            "test-guard": command_test_guard}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.stderr.write(__doc__)
+        sys.exit(2)
+    COMMANDS[sys.argv[1]](os.getcwd(), sys.argv[2:])
