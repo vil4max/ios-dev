@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: "Writes the production code of one task group of an approved plan, so that the group's failing tests pass: the smallest change, inside the group's files, copying the pattern the plan names. Never writes or edits a test and never commits; the supervising session reads its diff, runs the gate and commits. Use from the implement skill, once per group, on the model the plan's `Model:` mark names."
+description: "Writes the production code of one task group so that its failing tests pass, with the smallest change inside the group's files. Never edits tests and never commits; the calling session checks its diff and runs the gate. Use from the implement skill, once per group."
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: medium

@@ -1,6 +1,6 @@
 ---
 name: plan-critic
-description: "Read-only check of an implementation plan before the owner approves it: missing states and edge cases, conflicts with existing code and architecture, business rules without a source, acceptance criteria no test covers, localization and accessibility gaps. Every finding cites a plan line or a code file:line. Use once per plan and once per revised plan, from the plan skill."
+description: "Reviews an implementation plan before approval: missing states and edge cases, conflicts with existing code, business rules without a source, acceptance criteria no test covers, localization and accessibility gaps. Every finding cites a plan line or file:line. Read-only. Use from the plan skill, once per plan and once per revised plan."
 tools: Read, Grep, Glob
 model: opus
 effort: high

@@ -1,6 +1,6 @@
 ---
 name: release
-description: Publish a GitHub Release for any stack (iOS, Android, backend, tooling). Proposes the next semantic version from Conventional Commits, drafts user-facing notes, and creates the tag and the release only after the owner approves both. Use when the owner asks to cut, tag or publish a release. App Store and Google Play uploads are separate platform steps.
+description: "Publishes a GitHub Release for any stack: proposes the next semantic version from Conventional Commits, drafts user-facing notes, and creates the tag and the release after the person approves both. Use when asked to cut, tag or publish a release. Not for App Store or Google Play uploads."
 disable-model-invocation: true
 ---
 

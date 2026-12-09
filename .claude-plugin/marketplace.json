@@ -7,9 +7,9 @@
   "plugins": [
     {
       "name": "ios-dev",
-      "version": "0.11.2",
+      "version": "0.11.3",
       "source": "./plugins/ios-dev",
-      "description": "Spec-driven iOS development: a plan on Opus, test-first implementation by supervised subagents on per-group models, the ios-verify gate run by a Stop hook, an independent Opus reviewer, per-task feedback and release. Writes only to one output folder outside the project."
+      "description": "AI SDLC for iOS features: Claude takes a feature from an approved plan to tested, reviewed code. Skills drive the steps (plan, test-first implementation, review); subagents write the tests, the code and the review; hooks lint every edit and keep Claude from finishing until the ios-verify gate (build, tests, project checks) is green."
     }
   ]
 }

@@ -1,11 +1,6 @@
 ---
 name: testing
-description: >
-  Write, extend or review business-logic tests in any stack (view models, services,
-  repositories, async code): tests that find bugs, not tests that merely pass.
-  Use for the red step of implement (its test author), to add tests, improve coverage, review test
-  quality or diagnose flaky async tests. Not for UI screenshot tests or driving a
-  device.
+description: "Writes, extends or reviews business-logic tests (view models, services, repositories, async code) so that they catch bugs, not merely pass. Use to add tests, raise coverage, review test quality or fix flaky async tests; implement's test author uses it for the red step. Not for UI screenshot tests or driving a device."
 ---
 
 # Testing
@@ -16,23 +11,11 @@ Write tests that find bugs, not tests that merely pass.
 
 Do not begin by mirroring the implementation line by line. First model the observable behavior, state space, failure modes, and concurrency risks of the system under test.
 
-## Workflow
-
-1. Identify the public observable behavior of the SUT.
-   A feature (acceptance) test stays at the component's own API: the non-private
-   types and methods its callers use. It does not reach private or `fileprivate`
-   state, internal helpers no caller uses, or swizzling and reflection. A
-   `@testable import` of the app target itself is fine; a unit test inside its own
-   module may reach in.
-2. Identify dependencies and controllable test seams.
-3. Build a scenario matrix before writing tests (below).
-4. Weigh scenarios against the five categories as a risk prompt, not a required tally.
-5. Identify likely bugs and race conditions.
-6. Use the test framework the project already uses.
-7. Implement deterministic test doubles.
-8. Write behavior-focused tests.
-9. Check whether each test would fail for a plausible production bug.
-10. Report uncovered risks or production-code testability problems.
+A feature (acceptance) test stays at the component's own API: the non-private types and
+methods its callers use. It does not reach private or `fileprivate` state, internal helpers
+no caller uses, or swizzling and reflection. A `@testable import` of the app target itself
+is fine; a unit test inside its own module may reach in. Use the test framework the project
+already uses, and report production-code testability problems instead of testing around them.
 
 ## Scenario matrix
 
@@ -68,23 +51,6 @@ generates doubles with a command, run that command instead of writing them by
 hand. Test behavior through the type's internal or public API; never make a
 member less private only to test it. Never silently migrate an existing suite to
 another framework.
-
-## Test structure and naming
-
-Use Given / When / Then or Arrange / Act / Assert as internal structure. Follow the
-project convention when established; otherwise name a test by behavior, scenario
-and expected result, for example
-`load_whenSecondRequestFinishesFirst_keepsNewestResult`.
-
-## Test doubles
-
-Isolate external or nondeterministic dependencies through explicit test seams, preferably interface-based injection when appropriate.
-
-- **Stub** — returns configured values
-- **Spy** — records calls and arguments
-- **Fake** — simplified working implementation
-
-Do not mock pure value types or deterministic collaborators without reason. Do not require an interface solely to satisfy a template if an injected function is the better seam.
 
 ## Async and concurrency tests
 
@@ -124,31 +90,7 @@ report.
 
 Do not generate coverage-padding tests whose only purpose is executing lines.
 
-Tests are fast, independent, repeatable, self-validating and written with the code.
-
-## Pruning an existing suite
-
-Only when the owner asks to clean up tests. Work one module at a time, one commit
-per module. Delete a test that fails questions 1, 5 or 7 above: it duplicates
-another test, restates the code, or mirrors production logic in a double. A weak
-test that is the only one covering a path is rewritten, not deleted. Measure
-coverage per function before and after; every function whose coverage drops gets
-a reason in the report or a new test, and the mutants run only where coverage
-dropped. The pruning is reviewed by a session or agent that did not delete the
-tests (the `ios-dev:code-reviewer` agent), never graded by the author.
-
-## Output contract
-
-For generation tasks, provide or implement:
-
-1. Scenario matrix / identified risks
-2. Tests
-3. Test doubles/helpers required
-4. Uncovered risks or testability blockers
-
-5. The mutants run and the test that caught each
-
-For direct code edits, perform scenario analysis internally; keep prose concise.
+Prune existing tests only when the owner asks, and have a session or agent that did not delete them review every deletion.
 
 ## iOS
 

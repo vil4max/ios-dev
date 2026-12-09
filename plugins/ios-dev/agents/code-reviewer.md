@@ -1,6 +1,6 @@
 ---
 name: code-reviewer
-description: "Independent review of a change against its spec and plan, in any stack: spec fidelity beyond the tests, discriminating cases, an acceptance-criterion trace with wiring evidence, edits to existing tests, races, business results, flags and config, test-host isolation and security. Read-only. Use once after the last task group, then once more on the repair diff."
+description: "Reviews a finished change against its spec and plan: an acceptance-criterion trace with evidence, spec fidelity beyond the tests, edits to existing tests, races, configuration, test isolation and security. Read-only. Use once after the last task group and once on the repair diff."
 tools: Read, Grep, Glob
 model: opus
 effort: high

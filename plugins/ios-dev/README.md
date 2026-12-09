@@ -11,7 +11,7 @@ project.
 
 | Kind | Parts |
 |---|---|
-| Skills | `plan`, `implement`, `testing`, `trace`, `release`, `ios-release` |
+| Skills | `plan`, `implement`, `testing`, `trace`, `release`, `ios-release`, `improve` |
 | Agents | `plan-critic`, `test-author`, `implementer`, `code-reviewer`, `code-explainer` |
 | Hooks | SessionStart hook, Lint hook (after each Swift edit), Test guard (the `implementer` agent only), Stop hook (end of each turn) |
 | Scripts | `ios-verify` (the gate around `xcodebuild` and the simulator), `sdd-run` (the run record and the Stop hook) |
@@ -193,6 +193,21 @@ step is irreversible enough to need its own approval.
 
 **Cost.** About 1.8k tokens, plus its reference files when read.
 
+### `improve`
+
+`/ios-dev:improve [question or complaint]`, only when you call it. Looks at the newest
+feedback entries, tests a hypothesis for each deviation, separates a plugin cause from a
+project, environment or personal one, and gives at most three proposals as neutral text to
+copy; "no change needed" is a valid result. It also answers questions about how the plugin
+works, from `DESIGN.md`. It changes nothing but `<output>/improvements.md`.
+
+**When.** After a run that felt slow, expensive or wrong, or after several runs.
+
+**Why.** Claude in your project knows how the run went but not why the plugin is built this
+way; without both, a proposal repeats a rejected idea or trades quality for tokens.
+
+**Cost.** Nothing until you type it; then about 0.9k tokens plus the sections it reads.
+
 ## Agents
 
 ### `plan-critic`
@@ -281,7 +296,9 @@ project; without it they write into the repository.
 
 Runs `ios-verify lint-hook` after each `Edit` or `Write` of a Swift file in an
 attached project: the file is linted with the project's own `.swift-format`,
-`.swiftlint.yml` and SwiftLint baseline. A violation exits 2 and its lines go to
+`.swiftlint.yml` and SwiftLint baseline. It also records the file's path for the
+session in `<output>/run/edits.tsv`, which tells the Stop hook what Claude changed.
+A violation exits 2 and its lines go to
 Claude, so it fixes the file at once; each violation is also counted for the
 feedback. A project with a `.swiftlint.yml` and no `swiftlint` on `PATH` gets
 "SwiftLint not installed: lint not run. Install it with: brew install swiftlint",
@@ -314,14 +331,19 @@ refused too; the main session then makes that edit.
 
 Runs `sdd-run stop-hook` at the end of each turn. In an iOS project (an
 `.xcodeproj`, `.xcworkspace`, `project.yml` or `ios-verify.conf` at the root; a
-Swift package alone is not one), when a Swift file changed since the last green
-gate, it runs the gate itself (`ios-verify`, under a watchdog of
+Swift package alone is not one), when a Swift file that Claude wrote or edited in
+this session (`Edit` or `Write`, recorded by the Lint hook in `<output>/run/edits.tsv`)
+differs from the last green gate, it runs the gate itself (`ios-verify`, under a watchdog of
 `IOS_DEV_STOP_GATE_SECONDS`, default 1080 s, at most 1100 s, inside the hook's
 1200 s timeout; on the limit the whole process group is killed) and blocks the end
 of the turn while it is red, with the end of the log; a red tree is gated once.
 Only its own run or a full `ios-verify` gate counts as green, never a focused run
-or another command. After three blocks in a row it lets the turn end and shows you
-"gate red: not done" (or "gate timed out: not done"). If the hook itself fails, it
+or another command. A turn that edited no Swift is not gated outside an implement
+run, so your own uncommitted work, a pull or a branch switch costs no gate; Swift
+changed through a shell command is gated only during a run. After three blocks in a
+row it lets the turn end and shows you "gate red: not done" (or "gate timed out: not
+done"), and later turns are not blocked on that tree until Claude edits Swift again.
+It blocks with `{"decision": "block"}` and exit 0, never exit 2. If the hook itself fails, it
 blocks once and then lets the turn end with "Stop hook error ... not done". It
 works with the Bash tool denied and with no `sdd-run start`. During an implement
 run it also refuses to end until the last full gate through `sdd-run gate` exited 0
@@ -348,7 +370,7 @@ language), lint of the changed files with the project's own configs, build and
 unit tests under a watchdog, an executed-test count from the result bundle, and
 this worktree's own simulators. It also serves the hooks (`session-start`,
 `lint-hook`) and prints the output folder (`output-dir`). It is on the Bash tool's
-PATH while the plugin is enabled. Exit codes: 0 pass, 1 failure, 2 usage or setup
+PATH while the plugin is enabled. Exit codes: 0 pass, 1 failure, 2 usage error, 78 setup
 error, 124 timeout. The reference section below has every rule.
 
 **Why.** `xcodebuild` can hang after its tests, exit 0 with no test run, or share
@@ -361,7 +383,8 @@ timeout into a pass is what the hooks can trust.
 
 The implement run's record, in Python's standard library: `start`, `gate -- <gate
 command>` (runs the gate and records its exit code and tree), `stop "<reason>"`,
-`end` (refuses while a feature record is missing), `count` (review findings for
+`end` (refuses without a full gate that exited 0 on the current tree, naming the next
+command, and while a feature record is missing), `count` (review findings for
 the feedback), `status`, `metrics` (the fix share of the Conventional Commits and
 the escaped defects) and `stop-hook`. A run that ends or stops writes the feedback
 entry.
@@ -376,7 +399,7 @@ claim in the agent's text; the run record is what the Stop hook checks.
 | Component | When it runs | Reads | Writes or deletes | Network |
 |---|---|---|---|---|
 | `ios-verify` (bash 3.2) | on demand; after each Swift `Edit` or `Write` (Lint hook); by the Stop hook | the project tree, its lint configs and `ios-verify.conf` | the output folder only; creates and deletes its own simulator clones | none |
-| `sdd-run` (Python standard library) | on demand; before each `Edit` or `Write` and around the `implementer` agent (Test guard); at the end of each turn (Stop hook) | the repository's git state, the plan and feature records in the output folder | the output folder; unreferenced git objects of the working tree | none |
+| `sdd-run` (Python standard library) | on demand; before each `Edit` or `Write` and around the `implementer` agent (Test guard); at the end of each turn (Stop hook) | the repository's git state, the plan and feature records in the output folder | the output folder only (the tree fingerprint's git objects go to `<output>/tmp`, never to `.git`) | none |
 | skills and agents | when invoked | text the session reads | nothing by themselves | none |
 | MCP servers | none shipped | | | |
 
@@ -398,6 +421,7 @@ one folder per worktree, `<output>` = `<repo>-<hash of its physical path>`:
 | review files, runtime evidence | `<output>/review/` |
 | implement run state, Stop-hook gate log | `<output>/run/` |
 | per-task feedback | `<output>/feedback.md` |
+| proposals of `improve` | `<output>/improvements.md` |
 | simulators `ios-verify` created | `ios-dev-output/simulators/` |
 
 The project tree, its `.gitignore` and its `.git` folder are never written.
@@ -407,11 +431,27 @@ simulators are deleted on the next run; its plans stay. Only Xcode's own
 it is for any build on the Mac.
 
 **Feedback.** Each implement run that ends (`sdd-run end`) or stops (`sdd-run stop`)
-adds a dated entry at the top of `<output>/feedback.md`, newest first: the guards
+adds a dated entry at the top of `<output>/feedback.md`, newest first. It opens with
+`Unplanned`: what the cycle did that the plugin does not expect (a missing or misplaced
+step, a reviewer not on Opus, fewer tests, repeated red gates, calls or agents, silent
+gaps, polling, a very large context, a git hook bypassed, test-guard refusals,
+leftovers), each with a count and a time; `none` when no rule matched, `not checked`
+where the data is missing. It only reports. Then a log of the run in order, then the
+totals: the guards
 that fired (Stop-hook blocks and releases, red gates, gate timeouts, lint-hook
 findings, review findings by severity) and each plan group's model, returns and
-takeover. Counts only: no code, names, paths or the stop reason, so the file can
+takeover. Fixed words and numbers only: no code, names, paths or the stop reason, so the file can
 leave the machine as feedback on the plugin.
+
+## The improvement loop
+
+1. A run ends and leaves its entry in `feedback.md`.
+2. You type `/ios-dev:improve`. Claude weighs the entry against `DESIGN.md` and writes its
+   proposals to `improvements.md`. A script refuses a text that still holds code, paths or
+   names it can recognise.
+3. You read the text, since no script knows every name, and paste it to the plugin's maintainer.
+4. The change is made and tested in the plugin's own repository and reaches you as a new
+   version. Nothing edits the installed plugin.
 
 ## Without the Bash tool
 
@@ -468,8 +508,7 @@ ios-verify lint-hook            the PostToolUse hook's entry (JSON on stdin), be
 
 **Gate result.** Every full gate (never a focused `--only-testing` run) writes
 `<output>/verify/result`: its exit status and a fingerprint of the tree it ran on, the
-git tree of the working tree (without `specs/` and `build/verify/`, where older
-versions kept plans and logs). `ios-verify result`
+git tree of every tracked file and every untracked one that is not ignored. `ios-verify result`
 exits 0 only when that gate passed and the current tree has the same fingerprint;
 with `--committed` the HEAD commit must hold that tree too, so an uncommitted change
 or a `reset --soft` after the gate is refused. A tree edited while the gate runs is
@@ -521,7 +560,7 @@ the first of `origin/main`, `origin/HEAD`, `origin/master`, `main`, `master` tha
 resolves, else the branch's tracked upstream when it is a different branch
 (`--track origin/develop`); `--base REF` chooses one (a branch, a tag or a commit;
 an unknown ref is an error). With no base (a shallow clone, a `trunk` without
-origin) the lint exits 2 and asks for `--base REF` or `--all`; it never passes.
+origin) the lint exits 78 (a setup error) and asks for `--base REF` or `--all`; it never passes.
 `--all` lints the whole tree. A
 violation in a file the change did not touch never fails it. When `.swiftlint.yml`,
 `.swift-format`, the baseline or `ios-verify.conf` changed against the base, the
@@ -609,7 +648,9 @@ ending is named in the output, and a timeout never exits 0. `xcrun simctl` calls
 watched. Per-test timeouts (30 s default, 60 s maximum) are passed to every test run.
 Settings by environment variable: `IOS_VERIFY_IDLE_SECONDS`, `IOS_VERIFY_GRACE_SECONDS`,
 `IOS_VERIFY_BUILD_CAP_SECONDS`, `IOS_VERIFY_UNIT_CAP_SECONDS`, `IOS_VERIFY_UI_CAP_SECONDS`,
-`IOS_VERIFY_QUERY_CAP_SECONDS` (a value set this way is used as given, not scaled);
+`IOS_VERIFY_QUERY_CAP_SECONDS` (a value set this way is used as given, not scaled; the
+`build_cap_seconds`, `unit_cap_seconds` and `ui_cap_seconds` keys of `ios-verify.conf` set the
+three caps too, as positive whole seconds, and the environment variable wins);
 `IOS_VERIFY_DESTINATION` pins a destination, which is never erased.
 
 **The project's own gate.** When `ios-verify.conf` names `gate_command`, plain
@@ -620,6 +661,8 @@ decides: 0 passes, any other fails with exit 1, a timeout exits 124. `--ui` stil
 runs the UI scheme afterwards; `--only-testing` focused runs still go through
 `xcodebuild`. `--all`, `--base` and `--fix` shape the plugin's own lint, so with
 `gate_command` they are a usage error (exit 2); `ios-verify lint` still takes them.
+A `gate_command` that fails is exit 1 whatever its own status was (78 is reserved for
+setup errors).
 A conf value loses its outer quotes only when they wrap the whole value, so
 `gate_command=./ci_scripts/verify.sh "two words"` keeps its quoted argument.
 `swiftlint` and `swift-format` are needed only when a lint stage runs and the
@@ -652,6 +695,7 @@ Environment variables (set them in your shell or in Claude Code's `env` settings
 |---|---|---|
 | `IOS_DEV_OUTPUT` | `~/Developer/ios-dev-output` | the base of every output folder |
 | `IOS_DEV_STOP_GATE_SECONDS` | `1080` | the Stop hook's watchdog on its own gate run; capped at 1100 s, under the hook's 1200 s timeout |
+| `IOS_DEV_DISK_LIMIT_MB` | `5120` | the output folder's size that gets a line in `feedback.md` |
 | `IOS_VERIFY_IDLE_SECONDS`, `IOS_VERIFY_GRACE_SECONDS` | scaled by load | the gate's idle limit and the silence after a final marker |
 | `IOS_VERIFY_BUILD_CAP_SECONDS`, `IOS_VERIFY_UNIT_CAP_SECONDS`, `IOS_VERIFY_UI_CAP_SECONDS`, `IOS_VERIFY_QUERY_CAP_SECONDS` | 10, 5, 8, 2 min | the caps per `xcodebuild` kind |
 | `IOS_VERIFY_LOAD_SCALE_MAX` | `4` | the most the load may stretch the limits |
@@ -703,7 +747,31 @@ device_family=1
 
 # Extra xcodebuild arguments, appended to every run (a word list).
 #xcodebuild_flags=-parallel-testing-enabled NO
+
+# Time caps in seconds (positive whole numbers, used as given, not scaled by load; the
+# IOS_VERIFY_*_CAP_SECONDS environment variables win). A cap hit exits 124 and names its key.
+#build_cap_seconds=1200
+#unit_cap_seconds=900
+#ui_cap_seconds=900
+
+# A declined requirements layer: plan stops proposing one.
+#requirements_layer=none
 ```
+
+`feedback.md` (at the end of an implement run) also reports, from the transcripts, per model for
+the main session and each subagent type: input, output, cache read, cache write and messages, the
+median and maximum context per main turn, the minutes waiting for the person, and a NOT OPUS line
+for a code-reviewer, plan-critic or test-author that did not run on Opus or whose model is
+unknown. Agent types and models outside a fixed list read `other`, so no company name leaves with
+the file. A transcript shape it does not know gives `not available`.
+
+Exit codes of `ios-verify`: 0 pass, 1 failure, 2 usage error, 78 setup error (the output
+names the reason and the conf line that fixes it; the Stop hook shows it and neither calls it
+a red gate nor blocks on it, but an implement run cannot end on it), 124 timeout. `ios-verify hook-check` reports whether the project's pre-commit
+hook passes with nothing staged (`IOS_VERIFY_HOOK_CAP_SECONDS`, 120 s; git 2.36 or later);
+the hook's checks on staged files are not exercised. Every test run leaves
+`<output>/verify/runs/<n>-<kind>/run.json`; a focused run writes `focused.log` and
+`focused.xcresult`, never over the full gate's `tests.log` and `tests.xcresult`.
 
 ## Simulator guide
 
@@ -794,7 +862,8 @@ A small bug fix or a one-file ticket goes faster and at least as well with plain
 Claude Code: in an eval run (Opus 5.5 high, 3 runs per arm) the loop added
 quality only on the feature case, at about 2.4 times the cost, and on small
 tickets it pushed agents to build behaviour beyond the spec. The hooks still run
-for plain work in an iOS project: the Stop hook gates any turn that changed Swift.
+for plain work in an iOS project: the Stop hook gates any turn in which Claude
+edited Swift.
 
 The gate is always the project's own command (the one its CLAUDE.md or AGENTS.md
 names); the plugin adds no lint rules of its own. Specs and plans live in
@@ -810,7 +879,7 @@ team that keeps specs in its tracker points the plan skill there.
 | "gate timed out: not done" | the gate passed `IOS_DEV_STOP_GATE_SECONDS`: raise it (at most 1100), or run `ios-verify` in a terminal to see which stage is slow |
 | the turn will not end during an implement run | the last gate through `sdd-run gate` was red, the tree changed since, or a feature record is missing; the hook names which. After three failed repairs: `sdd-run stop "<reason>"` |
 | Claude asks for permission on every plan file | allow `Edit` and `Write` on `~/Developer/ios-dev-output/**` once in your user settings |
-| the lint exits 2 asking for `--base` | no base branch resolves (a shallow clone): pass `--base <ref>` or `--all` |
+| the lint exits 78 asking for `--base` | no base branch resolves (a shallow clone): pass `--base <ref>` or `--all` |
 | a simulator is missing or stuck | `ios-verify cleanup` deletes this worktree's simulators and DerivedData; the next gate recreates them |
 | where are the logs? | `ios-verify output-dir` prints the folder |
 

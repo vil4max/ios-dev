@@ -2,7 +2,7 @@
 # ios-verify: the one gate of the ios-dev plugin.
 #
 #   ios-verify [--all] [--base REF] [--fix] [--ui] [--only-testing ID]...
-#   ios-verify checks | lint | baseline | destination | run-sim | cleanup | result | watch | help
+#   ios-verify checks | hook-check | lint | baseline | destination | run-sim | cleanup | result | watch | help
 #
 # Stages, in order, each stops the run at its first failure: preflight, project
 # checks (device family, App Group entitlements), swift-format and swiftlint on
@@ -14,7 +14,8 @@
 # `tests_passed_in_log`). Every xcodebuild, the -list and
 # -showBuildSettings queries included, runs under a watchdog (see `watch_run`);
 # xcrun simctl calls do not.
-# Exit codes: 0 pass, 1 failure, 2 usage or setup error, 124 timeout.
+# Exit codes: 0 pass, 1 failure, 2 usage error, 78 setup error (the gate cannot run
+# because of configuration: see `setup_die`), 124 timeout.
 # bash 3.2 compatible: this runs on a stock macOS.
 set -o pipefail
 
@@ -64,6 +65,25 @@ die() {
   exit 2
 }
 
+# Rule: exit 78 means the gate could not run because of configuration (no single
+# scheme or container, a missing tool, a bad conf value, no lint base, no simulator),
+# and only that: a real build, lint or test failure exits 1, a timeout 124, a usage
+# error 2, and a project's own gate_command that fails is reported as 1.
+# Reason: the Stop hook tells the person a setup error with its fix instead of
+# blocking the turn with "gate red", and must key on a code no failure shares.
+# Accepted cost: callers that read 2 as "setup" must read 78 now.
+# The two lines it prints are what the Stop hook shows: "setup error: REASON" and
+# "fix: FIX" (the ios-verify.conf line or the step that cures it).
+SETUP_EXIT=78
+setup_die() {
+  setup_report "$@"
+  exit "$SETUP_EXIT"
+}
+setup_report() {
+  note "setup error: $1"
+  if [ -n "${2:-}" ]; then note "fix: $2"; fi
+}
+
 usage() {
   cat <<'EOF'
 ios-verify: build, lint and test an iOS app.
@@ -79,7 +99,12 @@ ios-verify: build, lint and test an iOS app.
     --only-testing ID            focused run: build and run only that test (Target/Class/test);
                                  repeatable; skips lint and project checks; never a substitute
                                  for the full gate
-  ios-verify checks              project checks only (device family, App Group entitlements)
+  ios-verify checks              project checks only (device family, App Group entitlements,
+                                 localization, development language), all of them reported at once
+  ios-verify hook-check          whether the project's pre-commit hook runs: `git hook run
+                                 --ignore-missing pre-commit` on a clean tree under a time limit
+                                 (IOS_VERIFY_HOOK_CAP_SECONDS, default 120); a hook that fails or
+                                 changes files is reported, never bypassed, fixed or reverted
   ios-verify lint [--all] [--base REF] [--fix]
                                  swift-format and swiftlint only
   ios-verify baseline            record the SwiftLint violations of every Swift file once
@@ -104,7 +129,8 @@ simulator registry to <base>/simulators. Nothing is written in the project. Each
 read from its bundle; a run that executed no test fails. When xcodebuild hangs after every
 expected test run passed, the watchdog ends it at the idle limit and the count is read from
 the log's summaries instead (the bundle was never finished).
-Exit codes: 0 pass, 1 failure, 2 usage or setup error, 124 timeout (idle or cap).
+Exit codes: 0 pass, 1 failure, 2 usage error, 78 setup error (configuration: the output names
+the reason and the ios-verify.conf line that fixes it), 124 timeout (idle or cap).
 EOF
 }
 
@@ -396,6 +422,57 @@ init_root() {
   DERIVED="$VDIR/DerivedData"
 }
 
+# cap_value NAME VALUE SOURCE: VALUE is a positive whole number of seconds, else a setup error.
+cap_value() {
+  case "$2" in
+    '' | *[!0-9]* | 0*) setup_die "$1 must be a positive whole number of seconds, got '$2' ($3)" "$1=<seconds> in ios-verify.conf" ;;
+  esac
+}
+
+# apply_cap_conf: build_cap_seconds, unit_cap_seconds and ui_cap_seconds in
+# ios-verify.conf set the caps of those xcodebuild kinds; the environment variable
+# of the same cap still wins, and both must be positive whole numbers. A conf value
+# is used as given, not scaled by the machine's load.
+# Rule: a cap hit is still a timeout (124), never a pass.
+# Reason: a large project's build and tests legitimately outrun the defaults, and
+# only the environment could raise them, out of the owner's sight and the repository.
+apply_cap_conf() {
+  local key var value
+  for key in build unit ui; do
+    var=$(printf 'IOS_VERIFY_%s_CAP_SECONDS' "$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')")
+    value=$(eval "printf '%s' \"\${$var:-}\"")
+    if [ -n "$value" ]; then
+      cap_value "$var" "$value" "environment"
+      continue
+    fi
+    value=$(conf_get "${key}_cap_seconds")
+    [ -n "$value" ] || continue
+    cap_value "${key}_cap_seconds" "$value" "ios-verify.conf"
+    case "$key" in
+      build) BUILD_CAP=$value ;;
+      unit) UNIT_CAP=$value ;;
+      ui) UI_CAP=$value ;;
+    esac
+  done
+}
+
+# cap_hint: after a timeout, names the conf key of the cap that ended it.
+cap_hint() {
+  local key value
+  [ "$WATCH_ENDING" = cap ] || return 0
+  case "$STAGE_NAME" in
+    build) key=build_cap_seconds; value=$BUILD_CAP ;;
+    tests) key=unit_cap_seconds; value=$UNIT_CAP ;;
+    ui) key=ui_cap_seconds; value=$UI_CAP ;;
+    gate) key=build_cap_seconds; value=$BUILD_CAP ;;
+    *) return 0 ;;
+  esac
+  say "ios-verify: the cap was reached after ${WATCH_SECONDS}s; it is $key=$value now: raise it in ios-verify.conf ($(printf 'IOS_VERIFY_%s' "$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')") in the environment wins)"
+  if [ "$STAGE_NAME" = gate ]; then
+    say "ios-verify: a gate_command run is capped at build_cap_seconds + unit_cap_seconds (${cap}s)"
+  fi
+}
+
 # ------------------------------------------------------- per-worktree state
 
 # Rule: the plugin writes only under one output folder, OUT_BASE/KEY, never in the
@@ -489,36 +566,78 @@ prune_state() {
 RESULT_START=""
 COMMITTED=0
 
-# tree_fingerprint [head]: the git tree of the working tree (or of HEAD), without
-# specs/ and build/verify/ (where plans and logs lived before 0.11.0); empty outside git, or
-# when git cannot add the tree (then HEAD's tree would pass for any edit). The
-# pathspecs are relative to ROOT: with IOS_VERIFY_ROOT a subfolder, edits outside it
-# are not part of the fingerprint.
+# tree_fingerprint [head]: the git tree of the repository's working tree (or of HEAD): every
+# tracked file, also one .gitignore matches, and every untracked file it does not match.
+# Empty outside git, or when git cannot add the tree (then HEAD's tree would pass for any
+# edit).
 #
-# Rule: exclude only the paths git does not already ignore. Reason: `git add -A` exits 1
-# when an explicit exclude pathspec names an ignored path (a repository that ignores
-# /build/), and the fingerprint would then be empty after every gate. Accepted cost: one
-# `git check-ignore` per path per fingerprint.
+# Rule: this is the only definition; sdd-run asks for it (`ios-verify tree-fingerprint DIR`),
+# and a clean checkout of a commit gives that commit's own tree, so a Base tree needs no
+# second one. Nothing is excluded. Reason: two definitions differed for a tracked ignored
+# file and for a project's own specs/, and the test-count guard then compared nothing.
+# Accepted cost: with IOS_VERIFY_ROOT a subfolder, an edit elsewhere in the repository
+# makes the result stale too.
+#
+# Rule: it writes nothing into the project's .git. The blobs `git add` makes go to a scratch
+# object folder under <output>/tmp, deleted each time; the tree objects go to
+# <output>/tmp/trees (FINGERPRINT_TREES), kept so sdd-run can diff two fingerprints
+# (tree_git); the repository's objects are read as alternates, so the id is the same.
+# Reason: the owner's rule that .git is never written; a 100 MB untracked file added 115 MB
+# to .git per fingerprint. Accepted cost: a fingerprint's blobs are gone, so `git show` of a
+# changed file in it fails; only names are diffed. IOS_VERIFY_KEEP_BLOBS=1 (the test guard's
+# snapshot, which it restores from) keeps them in the tree store too.
 tree_fingerprint() {
-  local index path
-  local excludes=()
-  git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || return 0
-  for path in specs build/verify; do
-    git -C "$ROOT" check-ignore -q -- "$path" 2>/dev/null || excludes+=(":(exclude)$path")
-  done
-  mkdir -p "$VDIR/tmp" || return 0
-  index=$(mktemp "$VDIR/tmp/index.XXXXXX") || return 0
-  rm -f "$index"
-  (
-    export GIT_INDEX_FILE="$index"
-    git -C "$ROOT" read-tree HEAD 2>/dev/null || git -C "$ROOT" read-tree --empty
-    if [ "${1-}" != head ]; then
-      git -C "$ROOT" add -A -- . ${excludes[@]+"${excludes[@]}"} >/dev/null 2>&1 || exit 1
+  local index top objects scratch trees tree real blobs
+  top=$(git -C "${TREE_DIR:-$ROOT}" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ] || return 0
+  objects=$(cd "$top" && cd "$(git rev-parse --git-path objects 2>/dev/null)" 2>/dev/null && pwd -P) || return 0
+  real=$(git -C "$top" rev-parse --git-path index 2>/dev/null)
+  case "$real" in /*) ;; *) real="$top/$real" ;; esac
+  trees="$OUT_DIR/tmp/trees"
+  mkdir -p "$trees" || return 0
+  index=$(mktemp "$OUT_DIR/tmp/index.XXXXXX") || return 0
+  scratch=$(mktemp -d "$OUT_DIR/tmp/objects.XXXXXX") || { rm -f "$index"; return 0; }
+  blobs=$scratch
+  [ "${IOS_VERIFY_KEEP_BLOBS:-}" != 1 ] || blobs=$trees
+  tree=$(
+    export GIT_INDEX_FILE="$index" GIT_OBJECT_DIRECTORY="$blobs"
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects:$trees"
+    # A split index would write its shared part into .git.
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.splitIndex GIT_CONFIG_VALUE_0=false
+    # The real index's stat data spares re-reading every file; any trouble with it (a split
+    # or sparse index) falls back to a fresh index of HEAD. Both give the same tree. `cp -p`
+    # keeps the index's mtime: git re-reads an entry as racily clean against it, and a new
+    # mtime let a same-size edit in the same second pass as unchanged.
+    if [ "${1-}" = head ] || ! cp -p "$real" "$index" 2>/dev/null || ! git -C "$top" add -A -- . >/dev/null 2>&1; then
+      rm -f "$index"
+      git -C "$top" read-tree HEAD 2>/dev/null || git -C "$top" read-tree --empty
+      if [ "${1-}" != head ]; then
+        git -C "$top" add -A -- . >/dev/null 2>&1 || exit 1
+      fi
     fi
-    git -C "$ROOT" rm -r -q --cached --ignore-unmatch -- specs build/verify >/dev/null 2>&1 || exit 1
-    git -C "$ROOT" write-tree 2>/dev/null
+    GIT_OBJECT_DIRECTORY="$trees" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects:$scratch" \
+      git -C "$top" write-tree 2>/dev/null
   )
-  rm -f "$index"
+  rm -rf "$index" "$scratch"
+  [ -z "$tree" ] || printf '%s\n' "$tree"
+}
+
+# head_state: `"head": "<HEAD commit>", "clean": true|false` for a run record. Clean: every
+# tracked file matches HEAD, and no untracked Swift file exists.
+#
+# Rule: sdd-run finds the baseline by HEAD and clean, not by the tree fingerprint. Reason: the
+# fingerprint holds every untracked file (a note, a local settings file), so a baseline taken
+# beside one never matched the Base tree and the test-count guard compared nothing. An
+# untracked Swift file can add tests, so it is not clean. Accepted cost: a stray untracked
+# Swift file at baseline time leaves the count "not compared".
+head_state() {
+  local top head clean=false
+  top=$(git -C "${TREE_DIR:-$ROOT}" rev-parse --show-toplevel 2>/dev/null)
+  head=$(git -C "${top:-.}" rev-parse -q --verify HEAD 2>/dev/null)
+  if [ -n "$top" ] && [ -n "$head" ] && git -C "$top" diff --quiet HEAD -- 2>/dev/null &&
+    [ -z "$(git -C "$top" ls-files --others --exclude-standard -- '*.swift' 2>/dev/null | head -n 1)" ]; then
+    clean=true
+  fi
+  printf '"head": "%s", "clean": %s' "$head" "$clean"
 }
 
 # arm_result: a full gate (never a focused run) records its ending in
@@ -623,11 +742,11 @@ resolve_project() {
   project=$(conf_get project)
   XB_CONTAINER=()
   if [ -n "$workspace" ]; then
-    [ -e "$ROOT/$workspace" ] || die "workspace '$workspace' from ios-verify.conf not found"
+    [ -e "$ROOT/$workspace" ] || setup_die "workspace '$workspace' from ios-verify.conf not found" "workspace=<path of the .xcworkspace, relative to the repository root> in ios-verify.conf"
     XB_CONTAINER=(-workspace "$ROOT/$workspace")
     CONTAINER_KIND=workspace
   elif [ -n "$project" ]; then
-    [ -e "$ROOT/$project" ] || die "project '$project' from ios-verify.conf not found"
+    [ -e "$ROOT/$project" ] || setup_die "project '$project' from ios-verify.conf not found" "project=<path of the .xcodeproj, relative to the repository root> in ios-verify.conf"
     XB_CONTAINER=(-project "$ROOT/$project")
     CONTAINER_KIND=project
   else
@@ -645,15 +764,25 @@ resolve_project() {
       fi
     fi
     if [ "${#XB_CONTAINER[@]}" -eq 0 ]; then
-      die "cannot pick one .xcworkspace or .xcodeproj in $ROOT; set workspace= or project= in ios-verify.conf"
+      setup_die "cannot pick one .xcworkspace or .xcodeproj in $ROOT" "workspace=<path> or project=<path> in ios-verify.conf"
     fi
   fi
   SCHEME=$(conf_get scheme)
   if [ -z "$SCHEME" ]; then
-    xcb_query "$VDIR/list.txt" "$VDIR/list.err" "${XB_CONTAINER[@]}" -list
+    command -v xcodebuild >/dev/null 2>&1 || setup_die "xcodebuild not found" "install Xcode"
+    # Rule: a failing -list is a failure (1) with its own error, never "0 schemes" (78).
+    # Reason: a project file the change broke is the model's to repair; as a setup error it
+    # would let the turn end. Accepted cost: an unusable Xcode reads as a failure too.
+    if ! xcb_query "$VDIR/list.txt" "$VDIR/list.err" "${XB_CONTAINER[@]}" -list; then
+      say "ios-verify: FAIL: xcodebuild -list could not read the project"
+      if [ -s "$VDIR/list.err" ]; then show_problems "$VDIR/list.err"; else show_problems "$VDIR/list.txt"; fi
+      exit 1
+    fi
     list=$(awk '/Schemes:/ { on = 1; next } on && NF { gsub(/^[ \t]+/, ""); print }' "$VDIR/list.txt")
     count=$(printf '%s' "$list" | grep -c .)
-    [ "$count" -eq 1 ] || die "set scheme= in ios-verify.conf (found $count schemes)"
+    if [ "$count" -ne 1 ]; then
+      setup_die "found $count schemes ($(printf '%s' "$list" | paste -sd, - | sed 's/,/, /g')), so scheme= is needed" "scheme=<one of the schemes above> in ios-verify.conf"
+    fi
     SCHEME=$list
   fi
   EXTRA_FLAGS=$(conf_get xcodebuild_flags)
@@ -731,7 +860,8 @@ stage_preflight() {
   fi
   if [ "$missing" -ne 0 ]; then
     stage_fail
-    fail_gate 2
+    setup_report "a tool the gate needs is missing (named above)" "install it as the line above says"
+    fail_gate "$SETUP_EXIT"
   fi
   stage_ok
   if [ "$NEEDS_LINT" = 1 ] && [ -f "$ROOT/.swiftlint.yml" ]; then check_swiftlint_version; fi
@@ -889,6 +1019,9 @@ check_device_family() {
   done <<EOF
 $BUILD_SETTINGS_TSV
 EOF
+  if [ "$problems" -gt 0 ]; then
+    say "    to adjust: device_family=<1|2|1,2|any> in ios-verify.conf (now '$expected'; any turns the check off)"
+  fi
   [ "$problems" -eq 0 ]
 }
 
@@ -1168,6 +1301,9 @@ EOF
   done <<EOF
 $swift
 EOF
+  if [ "$problems" -gt 0 ]; then
+    say "    to turn this check (and the development-language check) off: check_localization=false in ios-verify.conf"
+  fi
   [ "$problems" -eq 0 ]
 }
 
@@ -1208,7 +1344,21 @@ EOF
   done <<EOF
 $(find_in_root . -name project.pbxproj)
 EOF
+  if [ "$problems" -gt 0 ]; then
+    say "    to adjust: development_language=<code> in ios-verify.conf (now '$want')"
+  fi
   [ "$problems" -eq 0 ]
+}
+
+# run_project_checks: every project check runs, so one run reports every problem at once
+# (a person fixes the conf lines together instead of one per baseline).
+run_project_checks() {
+  local failed=0
+  check_device_family || failed=1
+  check_entitlements || failed=1
+  check_localization || failed=1
+  check_development_language || failed=1
+  return "$failed"
 }
 
 stage_checks() {
@@ -1218,7 +1368,7 @@ stage_checks() {
     show_problems "$VDIR/build-settings.err"
     fail_gate 1
   fi
-  if check_device_family && check_entitlements && check_localization && check_development_language; then
+  if run_project_checks; then
     stage_ok
   else
     stage_fail
@@ -1515,7 +1665,8 @@ cmd_session_start() {
 # ios-verify or without a lint config, an excluded file, a missing swift-format).
 cmd_lint_hook() {
   local file dir top prefix rel list missing
-  file=$(plutil -extract tool_input.file_path raw -o - - 2>/dev/null) || return 0
+  HOOK_INPUT=$(cat)
+  file=$(printf '%s' "$HOOK_INPUT" | plutil -extract tool_input.file_path raw -o - - 2>/dev/null) || return 0
   case "$file" in *.swift) ;; *) return 0 ;; esac
   [ -f "$file" ] || return 0
   # The root as the path the file came by, not its physical one: SwiftLint 0.65.1
@@ -1528,6 +1679,7 @@ cmd_lint_hook() {
   init_root
   attached_root || return 0
   rel=${prefix:+$prefix/}$(basename "$file")
+  record_edit "$rel"
   lint_configs
   # Rule: a project with a .swiftlint.yml and no swiftlint says so on every edit.
   # Reason: SwiftLint is a requirement of the plugin; a hook that skipped in silence
@@ -1560,6 +1712,20 @@ cmd_lint_hook() {
   # One line per violation for the run's feedback count (sdd-run); no file name.
   mkdir -p "$OUT_DIR/run" && echo 1 >>"$OUT_DIR/run/lint-findings.log"
   return 2
+}
+
+# record_edit PATH: notes in <output>/run/edits.tsv that this session (the hook input's
+# session_id) wrote or edited the Swift file PATH (relative to the repository root). Outside
+# an implement run the Stop hook gates only such files (sdd-run stop_gate). Rule: a failure to
+# write it never fails the edit. Reason: it only narrows when the hook gates. Accepted cost: a
+# lost line leaves that edit ungated outside a run.
+record_edit() {
+  local session line
+  session=$(printf '%s' "${HOOK_INPUT-}" | plutil -extract session_id raw -o - - 2>/dev/null) || session=""
+  line=$(printf '%s\t%s' "$session" "$1")
+  mkdir -p "$OUT_DIR/run" 2>/dev/null || return 0
+  grep -qxF "$line" "$OUT_DIR/run/edits.tsv" 2>/dev/null || printf '%s\n' "$line" >>"$OUT_DIR/run/edits.tsv" 2>/dev/null
+  return 0
 }
 
 # lint_hook_notice TEXT: shows TEXT to the owner as the hook's JSON systemMessage
@@ -1609,7 +1775,8 @@ stage_lint() {
     # against HEAD would pass every committed violation: stop instead.
     stage_fail
     note "no base: pass --base REF or --all (none of origin/main, origin/HEAD, origin/master, main, master or a tracked base branch resolves; --base HEAD lints only uncommitted files)"
-    fail_gate 2
+    setup_report "the lint has no base branch to take the merge base with" "fetch one of origin/main, origin/master, main or master (git fetch origin main), or set gate_command in ios-verify.conf to replace the plugin's lint"
+    fail_gate "$SETUP_EXIT"
   fi
   lint_configs
   if [ -z "$CFG_FORMAT" ]; then say "  lint: swift-format skipped, the project has no .swift-format"; fi
@@ -1801,6 +1968,7 @@ run_xcb() {
     # stage_tests, whose retry handles those; it still ends in 124 there.
     if [ "${WATCH_TESTS:-0}" = 1 ] && grep -Eq "$RUNNER_HANG|$LAUNCH_FLAKE" "$log"; then return 124; fi
     say "ios-verify: TIMEOUT at $STAGE_NAME after ${SECONDS}s"
+    cap_hint
     exit 124
   fi
   return "$status"
@@ -1826,7 +1994,8 @@ summary_value() {
 # Testing report separately ("Executed 0 tests" next to a Swift Testing run); the
 # one exception is the summary ending, handled in stage_tests. No
 # test executed (none found, a filter that matched nothing, all skipped) or an
-# unreadable bundle fails the gate.
+# unreadable bundle fails the gate, and the run's evidence says so (kind, scheme, action and
+# log are stage_tests' own, through bash's dynamic scope).
 count_tests() {
   local bundle=$1 json total passed failed skipped expected tool
   stage_begin "$2"
@@ -1839,6 +2008,7 @@ count_tests() {
       stage_fail
       say "    cannot read the test counts from $bundle"
       sed 's/^/    /' "$VDIR/count.err" | head -n 5
+      save_run "$kind" "$scheme" "$action" 1 "$log"
       fail_gate 1
       ;;
   esac
@@ -1850,16 +2020,66 @@ count_tests() {
     stage_fail
     say "    no test ran (total $total, skipped ${skipped:-0}): the scheme or test plan has no test, a filter matched nothing, or every test was skipped"
     say "    result bundle: $bundle"
+    save_run "$kind" "$scheme" "$action" 1 "$log"
     fail_gate 1
   fi
+  COUNT_TOTAL=$total COUNT_PASSED=${passed:-0} COUNT_SKIPPED=${skipped:-0} COUNT_FAILED=${failed:-0}
   stage_ok "tests: ${passed:-0} passed, ${skipped:-0} skipped, ${failed:-0} failed"
+}
+
+# COUNT_COMPLETE is false for a count read from the log's summaries: sdd-run never compares it.
+COUNT_TOTAL="" COUNT_PASSED="" COUNT_SKIPPED="" COUNT_FAILED="" COUNT_COMPLETE=true
+
+# json_str TEXT: TEXT as the inside of a JSON string.
+json_str() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n\r'
+}
+
+# save_run KIND SCHEME ACTION STATUS LOG: small evidence of one test run, kept in its own
+# folder <output>/verify/runs/<n>-<kind>/ (run.json and the end of the log), so a later run
+# never replaces it: the scheme, the test plan when the flags name one, the tree it ran
+# on, the tree the gate started on, the HEAD commit and whether it was clean (head_state), the
+# counts, the failing ids and the test bundles. Counts
+# are empty when the run ended before a summary, and for a project's own gate_command
+# (ACTION gate_command), whose tests ios-verify does not see. `sdd-run end` accepts a full
+# run's evidence as the gate. Rule: a failure to write evidence never fails the gate.
+# Reason: the evidence only records the run; the gate's verdict is the run's own.
+# Accepted cost: a run whose write failed is missing from the history sdd-run reads.
+save_run() {
+  local kind=$1 scheme=$2 action=$3 status=$4 log=$5 seq dir ids bundles plan tree start
+  mkdir -p "$VDIR/runs" || return 0
+  seq=$(($(find "$VDIR/runs" -mindepth 1 -maxdepth 1 -type d | grep -c .) + 1))
+  dir=$(printf '%s/runs/%03d-%s' "$VDIR" "$seq" "$kind")
+  mkdir -p "$dir" || return 0
+  ids=$(awk '/^Failing tests:/ { on = 1; next } on && NF { gsub(/^[ \t]+/, ""); print; next } on { exit }' "$log" 2>/dev/null |
+    head -n 50 | while IFS= read -r line; do printf '"%s",' "$(json_str "$line")"; done)
+  bundles=""
+  [ "$action" = gate_command ] || bundles=$(expected_test_runs 2>/dev/null | cut -f2 | sort -u | while IFS= read -r line; do printf '"%s",' "$(json_str "$line")"; done)
+  plan=$(printf '%s' "${EXTRA_FLAGS:-}" | sed -n 's/.*-testPlan[ =]\([^ ]*\).*/\1/p')
+  tree=$(tree_fingerprint)
+  # A --fix gate rewrites files on purpose, and a focused run binds to no tree.
+  case "$RESULT_START" in end) start="" ;; *) start=$RESULT_START ;; esac
+  printf '{"kind": "%s", "scheme": "%s", "test_plan": "%s", "action": "%s", "status": %s, "tree": "%s", "start_tree": "%s", %s, "total": %s, "passed": %s, "skipped": %s, "failed": %s, "complete": %s, "failing_ids": [%s], "bundles": [%s], "finished": %s, "seconds": %s}\n' \
+    "$kind" "$(json_str "$scheme")" "$(json_str "$plan")" "$action" "$status" "$tree" "$start" "$(head_state)" \
+    "${COUNT_TOTAL:-null}" "${COUNT_PASSED:-null}" "${COUNT_SKIPPED:-null}" "${COUNT_FAILED:-null}" "$COUNT_COMPLETE" \
+    "${ids%,}" "${bundles%,}" "$(date +%s)" "$SECONDS" >"$dir/run.json" 2>/dev/null
+  tail -n 300 "$log" >"$dir/$(basename "$log")" 2>/dev/null
+  return 0
 }
 
 # stage_tests NAME SCHEME CAP LOG-AND-BUNDLE-NAME DEST ACTION
 stage_tests() {
   local name=$1 scheme=$2 cap=$3 base=$4 dest=$5 action=$6
-  local log="$VDIR/$base.log" bundle="$VDIR/$base.xcresult" udid attempt id status=1
+  local kind=full udid attempt id status=1
   local filter=()
+  # A focused run has its own log and bundle: it never replaces the full gate's.
+  if [ "$base" = ui ]; then kind=ui; fi
+  if [ "${#ONLY_TESTING[@]}" -gt 0 ]; then
+    kind=focused
+    case "$base" in tests) base=focused ;; ui) base=focused-ui ;; esac
+  fi
+  local log="$VDIR/$base.log" bundle="$VDIR/$base.xcresult"
+  COUNT_TOTAL="" COUNT_PASSED="" COUNT_SKIPPED="" COUNT_FAILED="" COUNT_COMPLETE=true
   # Read by watch_run through bash's dynamic scope: only a test run may end on its
   # passing summaries (see tests_passed_in_log).
   local WATCH_TESTS=1
@@ -1879,10 +2099,13 @@ stage_tests() {
       # the summaries tests_passed_in_log already required to be whole and passing.
       stage_begin "$name-count"
       stage_ok "tests: $WATCH_TEST_COUNT passed, counted from the log (the result bundle was not finished)"
+      COUNT_TOTAL=$WATCH_TEST_COUNT COUNT_PASSED=$WATCH_TEST_COUNT COUNT_SKIPPED=0 COUNT_FAILED=0 COUNT_COMPLETE=false
+      save_run "$kind" "$scheme" "$action" 0 "$log"
       return 0
     fi
     if [ "$status" -eq 0 ]; then
       count_tests "$bundle" "$name-count"
+      save_run "$kind" "$scheme" "$action" 0 "$log"
       return 0
     fi
     # A simulator that fails to launch is a flake of the machine, not of the code:
@@ -1906,8 +2129,11 @@ stage_tests() {
     break
   done
   say "    result bundle: $bundle"
+  # The gate's verdict (1 failed, 124 timeout), not xcodebuild's own status.
+  if [ "$status" -ne 124 ]; then save_run "$kind" "$scheme" "$action" 1 "$log"; else save_run "$kind" "$scheme" "$action" 124 "$log"; fi
   if [ "$status" -eq 124 ]; then
     say "ios-verify: TIMEOUT at $STAGE_NAME after ${SECONDS}s"
+    cap_hint
     exit 124
   fi
   fail_gate 1
@@ -1933,6 +2159,10 @@ ensure_build_settings() {
   fi
 }
 
+sim_setup_error() {
+  setup_report "no test simulator could be created or found" "device=<simulator name> and os=<version> in ios-verify.conf, or IOS_VERIFY_DESTINATION in the environment"
+}
+
 cmd_gate() {
   local dest ui_scheme
   ui_scheme=$(conf_get ui_scheme)
@@ -1949,7 +2179,7 @@ cmd_gate() {
     stage_lint
   fi
   ensure_build_settings
-  dest=$(destination_for test) || { stage_begin simulator; stage_fail; fail_gate 2; }
+  dest=$(destination_for test) || { stage_begin simulator; stage_fail; sim_setup_error; fail_gate "$SETUP_EXIT"; }
   if [ "$WITH_UI" = 1 ] && [ "${#ONLY_TESTING[@]}" -gt 0 ]; then
     stage_tests ui "$ui_scheme" "$UI_CAP" ui "$dest" test
   else
@@ -1987,6 +2217,11 @@ cmd_project_gate() {
   # cost: a project's own ios-verify on PATH is shadowed by the plugin's.
   PATH="$SELF_DIR:$PATH" watch_run "$cap" "$IDLE_SECONDS" "$((cap + IDLE_SECONDS + 1))" "$VDIR/gate.log" "$BASH" -c "$command"
   status=$?
+  case "$status:$WATCH_ENDING" in
+    0:*) save_run full "" gate_command 0 "$VDIR/gate.log" ;;
+    *:idle | *:cap) save_run full "" gate_command 124 "$VDIR/gate.log" ;;
+    *) save_run full "" gate_command 1 "$VDIR/gate.log" ;;
+  esac
   if [ "$status" -ne 0 ]; then
     stage_fail
     say "    $(describe_ending), status $status"
@@ -1994,6 +2229,7 @@ cmd_project_gate() {
     say "    log: $VDIR/gate.log"
     if [ "$WATCH_ENDING" = idle ] || [ "$WATCH_ENDING" = cap ]; then
       say "ios-verify: TIMEOUT at gate after ${SECONDS}s"
+      cap_hint
       exit 124
     fi
     fail_gate 1
@@ -2003,7 +2239,7 @@ cmd_project_gate() {
   if [ "$WITH_UI" = 1 ]; then
     resolve_project
     ensure_build_settings
-    dest=$(destination_for test) || { stage_begin simulator; stage_fail; fail_gate 2; }
+    dest=$(destination_for test) || { stage_begin simulator; stage_fail; sim_setup_error; fail_gate "$SETUP_EXIT"; }
     stage_tests ui "$ui_scheme" "$UI_CAP" ui "$dest" test
   fi
   say "ios-verify: PASS in ${SECONDS}s (the project's gate; log in $VDIR/gate.log)"
@@ -2015,12 +2251,95 @@ cmd_checks() {
     show_problems "$VDIR/build-settings.err"
     exit 1
   fi
-  if check_device_family && check_entitlements && check_localization && check_development_language; then
+  if run_project_checks; then
     say "checks: ok"
   else
     say "checks: FAILED"
     exit 1
   fi
+}
+
+# hook-check: does the project's pre-commit hook run? Rule: it runs on a clean tree only,
+# under a time limit, through `git hook run` (git resolves core.hooksPath itself), and
+# what it changes or breaks is reported and left as it is. Reason: a hook whose tools
+# were not built failed two commits of a task late; nothing may bypass it (no
+# --no-verify, no core.hooksPath change) or silently repair it. Accepted cost: a dirty
+# tree is not probed, a hook that writes outside the tree is not noticed, and with nothing
+# staged the hook's checks on staged files are not exercised (the verdict says so). During an
+# implement run the result is a step of its timeline, in fixed words.
+cmd_hook_check() {
+  local status=0 HOOK_RESULT="not run" began=$SECONDS
+  probe_commit_hook || status=$?
+  if grep -q '"state": *"active"' "$OUT_DIR/run/run.json" 2>/dev/null; then
+    printf '{"at": %s, "step": "hook-check", "result": "%s", "seconds": %s}\n' \
+      "$(date +%s)" "$HOOK_RESULT" "$((SECONDS - began))" >>"$OUT_DIR/run/timeline.jsonl"
+  fi
+  return "$status"
+}
+
+probe_commit_hook() {
+  local before after cap status top hook
+  cap="${IOS_VERIFY_HOOK_CAP_SECONDS:-120}"
+  cap_value IOS_VERIFY_HOOK_CAP_SECONDS "$cap" environment
+  mkdir -p "$VDIR"
+  if ! top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null); then
+    say "hook-check: not run: $ROOT is not a git repository"
+    return 0
+  fi
+  # `git hook` (2.36) came with `hook run`; git lists its builtins. The exit code of
+  # `hook run -h` is no probe: git 2.56 changed it, and every hook check read "not run".
+  if ! git -C "$top" --list-cmds=builtins 2>/dev/null | grep -qx hook; then
+    say "hook-check: not run: this git has no 'git hook run' (it needs 2.36 or later), so whether a commit will pass is unknown"
+    return 0
+  fi
+  # The hook file, through core.hooksPath; `git hook list` (2.54) also knows hooks set in
+  # the git config.
+  hook=$(cd "$top" && git rev-parse --git-path hooks/pre-commit)
+  if ! (cd "$top" && [ -f "$hook" ] && [ -x "$hook" ]) && ! git -C "$top" hook list pre-commit >/dev/null 2>&1; then
+    say "hook-check: no pre-commit hook"
+    HOOK_RESULT="no hook"
+    return 0
+  fi
+  before=$(git -C "$ROOT" status --porcelain --untracked-files=all)
+  if [ -n "$before" ]; then
+    say "hook-check: not run: the tree is not clean, so a change by the hook could not be told from yours; run it again on a clean tree"
+    return 0
+  fi
+  # A grace longer than the cap, as for the project's gate: an xcodebuild marker in the
+  # hook's output must never be read as the hook's own verdict.
+  watch_run "$cap" "$IDLE_SECONDS" "$((cap + IDLE_SECONDS + 1))" "$VDIR/hook-check.log" \
+    git -C "$top" hook run --ignore-missing pre-commit
+  status=$?
+  after=$(git -C "$ROOT" status --porcelain --untracked-files=all)
+  if [ "$status" -eq 124 ]; then
+    HOOK_RESULT="timed out"
+    say "hook-check: TIMEOUT: the pre-commit hook ran past ${cap}s ($(describe_ending)); tell the person, never bypass it. Log: $VDIR/hook-check.log"
+    hook_changes "$after"
+    return 124
+  fi
+  if [ "$status" -ne 0 ]; then
+    HOOK_RESULT="failed"
+    say "hook-check: the pre-commit hook FAILS (exit $status) on a clean tree. Last lines:"
+    tail -n 15 "$VDIR/hook-check.log" | cut -c1-300 | sed 's/^/    /'
+    say "hook-check: tell the person; never --no-verify, never change core.hooksPath, and do not fix or revert the cause unless it is inside the task's scope or he says so. Log: $VDIR/hook-check.log"
+    hook_changes "$after"
+    return 1
+  fi
+  if [ "$after" != "$before" ]; then
+    HOOK_RESULT="changed files"
+    hook_changes "$after"
+    say "hook-check: tell the person; a hook that rewrites files will change every commit of this task"
+    return 1
+  fi
+  HOOK_RESULT="passed unstaged"
+  say "hook-check: the pre-commit hook passes with nothing staged; its checks on staged files were not exercised"
+}
+
+# hook_changes STATUS: the files a hook changed on the clean tree, when there are any.
+hook_changes() {
+  [ -n "$1" ] || return 0
+  say "hook-check: the pre-commit hook changed the tree (left as it is, nothing reverted):"
+  printf '%s\n' "$1" | head -n 20 | sed 's/^/    /'
 }
 
 cmd_lint() {
@@ -2091,7 +2410,7 @@ baseline_needle() {
 
 cmd_run_sim() {
   local dest udid app bundle name
-  dest=$(destination_for run) || exit 2
+  dest=$(destination_for run) || { sim_setup_error; exit "$SETUP_EXIT"; }
   udid=$(udid_of_destination "$dest")
   mkdir -p "$VDIR"
   load_build_settings || { show_problems "$VDIR/build-settings.err"; exit 1; }
@@ -2126,7 +2445,7 @@ main() {
   local sub=gate role=test project_gate
   case "${1-}" in
     -h | --help | help) usage; exit 0 ;;
-    checks | lint | baseline | destination | run-sim | cleanup | result | watch) sub=$1; shift ;;
+    checks | hook-check | lint | baseline | destination | run-sim | cleanup | result | watch) sub=$1; shift ;;
     lint-hook)
       cmd_lint_hook
       exit $?
@@ -2140,6 +2459,14 @@ main() {
       say "$OUT_DIR"
       exit 0
       ;;
+    tree-fingerprint)
+      # DIR's own output folder keeps its trees, where sdd-run's tree_git looks for them.
+      [ -z "${2-}" ] || IOS_VERIFY_ROOT=$2
+      init_root
+      TREE_DIR=${2:-$ROOT}
+      tree_fingerprint
+      exit 0
+      ;;
   esac
   init_root
   if [ "$sub" = watch ]; then
@@ -2150,7 +2477,7 @@ main() {
     cmd_cleanup
     exit $?
   fi
-  case "$sub" in gate | destination | run-sim) prune_state; register_root ;; esac
+  case "$sub" in gate | destination | run-sim) apply_cap_conf; prune_state; register_root ;; esac
   if [ "$sub" = destination ] && [ "${1-}" = run ]; then
     role=run
     shift
@@ -2167,6 +2494,10 @@ main() {
       *) die "unknown argument $1 (try: ios-verify help)" ;;
     esac
   done
+  if [ "$sub" = hook-check ]; then
+    cmd_hook_check
+    exit $?
+  fi
   if [ "$sub" = lint ]; then
     NEEDS_XCODE=0
     cmd_lint

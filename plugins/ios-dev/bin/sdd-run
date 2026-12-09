@@ -4,16 +4,18 @@
   sdd-run start <feature>     mark an implement run active in this repository
   sdd-run gate -- <command>   run the full gate, record its exit code and the tree
   sdd-run stop "<reason>"     end the run without a pass (three failed repairs)
-  sdd-run end                 end the run after the report; refuses while a feature
-                              record is missing (see missing_records)
+  sdd-run end                 end the run after the report; refuses without a full gate
+                              that exited 0 on the current tree (see gate_missing) and
+                              while a feature record is missing (see missing_records)
   sdd-run count <event> [n]   add review findings (review-high|medium|low) to the
                               run's feedback counters
   sdd-run status              print the run state
 
 A run that ends or stops adds a dated entry at the top of <output>/feedback.md:
-the guard events it counted (Stop-hook blocks and releases, red gates, gate
-timeouts, lint findings, review findings) and each plan group's `Ran:` marks.
-Counts only: no code, names or paths.
+what the cycle did that was not planned, a short log of the run, the guard events
+it counted (Stop-hook blocks and releases, red gates, gate timeouts, lint findings,
+review findings) and each plan group's `Ran:` marks.
+Fixed words and numbers only: no code, names or paths.
   sdd-run metrics [--since R] the fix share of the commits and the escaped defects
   sdd-run stop-hook           the Stop hook (reads the hook input on stdin)
   sdd-run test-guard          keeps ios-dev:implementer off the tests (hook input on stdin)
@@ -25,6 +27,8 @@ from <output>/specs/<feature>/. Pass evidence is the recorded exit code of the g
 command, never its log text. Standard library only.
 """
 
+import contextlib
+import datetime
 import fcntl
 import json
 import os
@@ -43,7 +47,7 @@ ESCAPE = 'sdd-run stop "<reason>"'
 def git(args, cwd, env=None):
     result = subprocess.run(["git"] + args, cwd=cwd, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            universal_newlines=True)
+                            universal_newlines=True, errors="replace")
     if result.returncode != 0:
         return None
     return result.stdout.strip()
@@ -77,30 +81,59 @@ def read_json(path):
 
 
 def write_json(path, value):
+    """Replaces the file in one step: a hook that reads it meanwhile never sees half of it."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as handle:
-        json.dump(value, handle)
+    handle, scratch = tempfile.mkstemp(prefix=".write-", dir=os.path.dirname(path))
+    with os.fdopen(handle, "w") as stream:
+        json.dump(value, stream)
+    os.replace(scratch, path)
 
 
-def tree_fingerprint(cwd):
-    """The tree of every tracked and untracked, non-ignored file outside specs/.
+@contextlib.contextmanager
+def state_lock(directory):
+    """Held for one read-change-write of a counter file: the hooks of parallel subagents run at
+    the same time. Never nest it: a second lock in one process waits for the first."""
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "state.lock"), "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
-    Commits do not change it, and neither do plan ticks or review lows under
-    specs/; any code edit after the gate does.
-    """
+
+def tree_fingerprint(cwd, keep_blobs=False):
+    """The tree of every tracked and every untracked, non-ignored file, from ios-verify, so
+    both scripts agree on it. A commit of the whole tree does not change it; any edit does.
+    Its objects are outside .git (read them with tree_git); KEEP_BLOBS keeps the file contents
+    too, for a snapshot that is restored from."""
     top = git(["rev-parse", "--show-toplevel"], cwd)
     if top is None:
         return None
-    out = output_dir(cwd)
-    if out is None:
-        return None
-    scratch_base = os.path.join(out, "run", "tmp")
-    os.makedirs(scratch_base, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=scratch_base) as scratch:
-        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(scratch, "index"))
-        if git(["add", "-A", "--", ".", ":(exclude)specs"], top, env) is None:
-            return None
-        return git(["write-tree"], top, env)
+    env = dict(os.environ, IOS_VERIFY_KEEP_BLOBS="1") if keep_blobs else None
+    result = subprocess.run([IOS_VERIFY, "tree-fingerprint", top], cwd=top, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            universal_newlines=True)
+    return result.stdout.strip() or None
+
+
+TREE_STORES = {}
+
+
+def tree_git(args, cwd):
+    """A read-only git command that can read the trees of tree_fingerprint, which ios-verify
+    keeps in <output>/tmp/trees, not in the project's .git.
+
+    Rule: only reading commands (diff, show) go through it. Reason: an object found in that
+    store is not written to .git, so a commit made with it could point at a tree .git lacks.
+    Accepted cost: none known.
+    """
+    if cwd not in TREE_STORES:
+        out = output_dir(cwd)
+        TREE_STORES[cwd] = os.path.join(out, "tmp", "trees") if out else None
+    store = TREE_STORES[cwd]
+    if not store:
+        return git(args, cwd)
+    extra = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    return git(args, cwd, dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=(
+        store + os.pathsep + extra if extra else store)))
 
 
 def require_state(cwd):
@@ -123,9 +156,10 @@ MODELS = ("haiku", "sonnet", "opus", "fable", "inherit")
 
 def bump(directory, event, amount=1):
     path = os.path.join(directory, "events.json")
-    events = read_json(path) or {}
-    events[event] = events.get(event, 0) + amount
-    write_json(path, events)
+    with state_lock(directory):
+        events = read_json(path) or {}
+        events[event] = events.get(event, 0) + amount
+        write_json(path, events)
 
 
 def file_evidence(out, feature):
@@ -156,7 +190,8 @@ def command_start(cwd, args):
     file_evidence(os.path.dirname(directory), args[0] if args else "")
     write_json(os.path.join(directory, "run.json"),
                {"state": "active", "feature": args[0] if args else "", "started": time.time()})
-    for name in ("gate.json", "events.json", LINT_FINDINGS):
+    for name in ("gate.json", "events.json", "agents-open.json", "tests-missing.json",
+                 "transcript.json", TIMELINE, LINT_FINDINGS):
         try:
             os.remove(os.path.join(directory, name))
         except OSError:
@@ -174,23 +209,822 @@ def command_count(cwd, args):
     bump(require_state(cwd), event, int(amount))
 
 
+def plan_base(cwd, run):
+    """The commit of the plan's `Base:` line, or None."""
+    out, feature = output_dir(cwd), (run or {}).get("feature") or ""
+    if out is None or not feature:
+        return None
+    try:
+        with open(os.path.join(out, "specs", feature, "plan.md")) as handle:
+            base_field = plan_field(handle.read(), "Base")
+    except OSError:
+        return None
+    return base_field.split()[0].strip("`") if base_field else None
+
+
+def base_of(cwd, run):
+    """(the plan's Base commit, its tree), each None when unknown."""
+    base = plan_base(cwd, run)
+    commit = git(["rev-parse", "-q", "--verify", "%s^{commit}" % base], cwd) if base else None
+    return commit, (git(["rev-parse", "%s^{tree}" % commit], cwd) if commit else None)
+
+
+def is_baseline(record, base):
+    """Whether a run record is a full run of the baseline: on BASE's commit, tracked files clean.
+
+    Rule: a record with a `head` matches by HEAD and `clean`, never by its tree. Reason: the
+    tree fingerprint holds untracked files, so a note beside the baseline made it miss the Base
+    tree and the test-count guard compared nothing. Accepted cost: a record from before 0.11.3
+    has no `head` and still matches by its tree.
+    """
+    commit, tree = base
+    if record.get("kind") != "full":
+        return False
+    if "head" in record:
+        return bool(commit) and record.get("head") == commit and record.get("clean") is True
+    return bool(tree) and record.get("tree") == tree
+
+
+# ---- tokens and waiting, read once from the transcripts when a run closes
+#
+# Rule: nothing here may fail a hook or a run; every unexpected shape gives "not available".
+# Reason: Claude Code's transcript format is internal and changes between versions.
+# Accepted cost: a changed format loses the token lines until this reader is updated.
+#
+# Rule: an agent type or a model reaches feedback.md only as a name listed or rebuilt here,
+# anything else as "other". Reason: the file leaves the company, and a custom agent's name or
+# a Bedrock profile's ARN names it. Accepted cost: custom agents and unknown models share one
+# line, and a new model family reads "other" until it is added.
+OPUS_EXPECTED = ("ios-dev:code-reviewer", "ios-dev:plan-critic", "ios-dev:test-author")
+AGENT_TYPES = OPUS_EXPECTED + ("ios-dev:implementer", "ios-dev:code-explainer", "general-purpose",
+                               "Explore", "Plan", "claude-code-guide", "statusline-setup")
+CLAUDE_MODEL = re.compile(
+    r"(?:(?:[a-z-]{2,8}\.)?anthropic\.)?claude-(haiku|sonnet|opus|fable)-([0-9]{1,2})(?:-([0-9]{1,2}))?"
+    r"(?:[-@][0-9]{8})?(?:-v[0-9]+(?::[0-9]+)?)?(?:\[1m\])?")
+
+
+def agent_name(kind):
+    return kind if kind in AGENT_TYPES else "other"
+
+
+def model_name(model):
+    """claude-<family>-<version>, rebuilt from the parts of a known Claude id, else "other"."""
+    match = CLAUDE_MODEL.fullmatch(model) if isinstance(model, str) else None
+    return "-".join(["claude"] + [part for part in match.groups() if part]) if match else "other"
+
+
+# A user entry that is not a person: injected reminders and background-task notices.
+NOT_HUMAN = ("<system-reminder", "<task-notification", "<local-command", "<command-stdout")
+
+
+def parse_ts(value):
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def transcript_entries(path):
+    entries = []
+    try:
+        with open(path, errors="replace") as handle:
+            for line in handle:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict):
+                    entries.append(entry)
+    except OSError:
+        return None
+    return entries
+
+
+def usage_by_message(entries, start):
+    """{message id: (model, usage dict)}: the last usage of each id in the window (repeated lines
+    of one message carry growing output counts), assistant entries only."""
+    found = {}
+    for entry in entries:
+        message = entry.get("message")
+        stamp = parse_ts(entry.get("timestamp"))
+        if (entry.get("type") != "assistant" or not isinstance(message, dict)
+                or stamp is None or stamp < start):
+            continue
+        usage, mid = message.get("usage"), message.get("id")
+        # "<synthetic>" is Claude Code's own placeholder message (no API call, zero usage).
+        if (not isinstance(usage, dict) or not isinstance(mid, str)
+                or message.get("model") == "<synthetic>"):
+            continue
+        numbers = {key: usage.get(key) for key in ("input_tokens", "output_tokens",
+                                                   "cache_read_input_tokens",
+                                                   "cache_creation_input_tokens")}
+        if not all(isinstance(value, int) for value in numbers.values()):
+            continue
+        numbers["at"] = stamp
+        found[mid] = (model_name(message.get("model")), numbers)
+    return found
+
+
+def token_line(label, model, group):
+    totals = [sum(usage[key] for _, usage in group) for key in (
+        "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
+    return ("- Tokens %s (%s): input %d, output %d, cache read %d, cache write %d, messages %d"
+            % (label, model, totals[0], totals[1], totals[2], totals[3], len(group)))
+
+
+def is_human(entry):
+    """A real person's message: not a tool result, not an injected reminder or notice."""
+    message = entry.get("message")
+    if entry.get("type") != "user" or entry.get("isMeta") or "toolUseResult" in entry:
+        return False
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(content.strip()) and not content.lstrip().startswith(NOT_HUMAN)
+    if isinstance(content, list) and content:
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") not in ("text", "image"):
+                return False
+            if item.get("type") == "text" and str(item.get("text", "")).lstrip().startswith(NOT_HUMAN):
+                return False
+        return True
+    return False
+
+
+def in_window(entries, start):
+    """(time, entry) of the entries from START on, in order."""
+    stamped = [(parse_ts(entry.get("timestamp")), entry) for entry in entries]
+    return sorted((pair for pair in stamped if pair[0] is not None and pair[0] >= start),
+                  key=lambda pair: pair[0])
+
+
+def waits(entries, start):
+    """(time, seconds) between the end of a turn (the last assistant or tool-result entry) and
+    the next real human message, inside the window."""
+    waited, last = [], None
+    for stamp, entry in in_window(entries, start):
+        if is_human(entry):
+            if last is not None:
+                waited.append((last, stamp - last))
+            last = None
+        elif entry.get("type") == "assistant" or (entry.get("type") == "user"
+                                                  and "toolUseResult" in entry):
+            last = stamp
+    return waited
+
+
+def context_of(usage):
+    return usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]
+
+
+def read_transcripts(directory, run):
+    """The main transcript and the subagents' beside it, read once; None on any problem.
+
+    Keys: entries and main (usage by message id) of the main session; agents, each with its
+    kind, its entries, the first time inside the window and whether it only ran before it; kinds,
+    the subagents' usage by (agent type, model)."""
+    try:
+        path = (read_json(os.path.join(directory, "transcript.json")) or {}).get("path")
+        start = (run or {}).get("started")
+        entries = transcript_entries(path) if isinstance(path, str) and start else None
+        if entries is None:
+            return None
+        data = {"entries": entries, "main": usage_by_message(entries, start), "agents": [], "kinds": {}}
+        agents_dir = path[:-len(".jsonl")] + "/subagents" if path.endswith(".jsonl") else None
+        for name in sorted(os.listdir(agents_dir)) if agents_dir and os.path.isdir(agents_dir) else []:
+            if not (name.startswith("agent-") and name.endswith(".jsonl")):
+                continue
+            meta = read_json(os.path.join(agents_dir, name[:-len(".jsonl")] + ".meta.json")) or {}
+            kind = agent_name(meta.get("agentType"))
+            own = transcript_entries(os.path.join(agents_dir, name)) or []
+            window, found = in_window(own, start), usage_by_message(own, start)
+            data["agents"].append({"kind": kind, "entries": [entry for _, entry in window],
+                                   "first": window[0][0] if window else None,
+                                   "before": not found and bool(in_window(own, 0))})
+            for model, usage in found.values():
+                data["kinds"].setdefault((kind, model), []).append((model, usage))
+        # No message of the main session was read: the format is not the known one.
+        return data if data["main"] else None
+    except Exception:  # noqa: BLE001 - an unreadable transcript never fails a run
+        return None
+
+
+def transcript_lines(data, run):
+    """feedback.md's token and waiting lines for the run window; "not available" without data."""
+    if data is None:
+        return ["- Tokens: not available", "- Waiting: not available"]
+    lines, by_model, kinds = [], {}, data["kinds"]
+    for model, usage in data["main"].values():
+        by_model.setdefault(model, []).append((model, usage))
+    for model, group in sorted(by_model.items()):
+        lines.append(token_line("main", model, group))
+    contexts = sorted(context_of(usage) for _, usage in data["main"].values())
+    if contexts:
+        lines.append("- Main context per turn median %d, max %d"
+                     % ((contexts[(len(contexts) - 1) // 2] + contexts[len(contexts) // 2]) // 2,
+                        contexts[-1]))
+    for (kind, model), group in sorted(kinds.items()):
+        lines.append(token_line(kind, model, group))
+        if kind in OPUS_EXPECTED and model == "other":
+            lines.append("- OPUS NOT CONFIRMED: %s: model unknown (its frontmatter says opus)" % kind)
+        elif kind in OPUS_EXPECTED and not model.startswith("claude-opus-"):
+            lines.append("- NOT OPUS: %s ran on %s (its frontmatter says opus)" % (kind, model))
+    for kind in sorted({agent["kind"] for agent in data["agents"] if agent["before"]}):
+        if not any(k == kind for k, _ in kinds):
+            lines.append("- Not covered: %s ran before the run started" % kind)
+    waited = sum(seconds for _, seconds in waits(data["entries"], run["started"]))
+    return lines + ["- Waiting for the person: %d min" % round(waited / 60)]
+
+
+def note_transcript(directory, event):
+    """Remembers the transcript path a hook was given while a run is active, whether the run
+    had another one before (more), and the run's start, for a reader after the run closed."""
+    path = event.get("transcript_path")
+    if isinstance(path, str) and path and directory and run_active(directory):
+        old = read_json(os.path.join(directory, "transcript.json")) or {}
+        if old.get("path") != path:
+            run = read_json(os.path.join(directory, "run.json")) or {}
+            write_json(os.path.join(directory, "transcript.json"),
+                       {"path": path, "more": bool(old), "started": run.get("started")})
+
+
+def last_session_only(directory, data, start):
+    """Whether the run began in an earlier session than the one transcript that was read."""
+    stamps = [stamp for stamp, _ in in_window(data["entries"], 0)[:1]]
+    return bool((read_json(os.path.join(directory, "transcript.json")) or {}).get("more")
+                or stamps and stamps[0] > start)
+
+
+def time_line(cwd, run, events):
+    """Where the run's time went, from what code observes: numbers only. The baseline is the
+    full test runs of the baseline (is_baseline; red ones counted apart); gates and subagents
+    come from counters; the rest is what nothing accounts for (it may be waiting for the person)."""
+    out = output_dir(cwd)
+    started = (run or {}).get("started")
+    if out is None or not started:
+        return None
+    total = max(int(time.time() - started), 0)
+    base = base_of(cwd, run)
+    baseline = runs = red = 0
+    for record in run_records(out):
+        if is_baseline(record, base):
+            runs += 1
+            baseline += int(record.get("seconds") or 0)
+            red += 1 if record.get("status") != 0 else 0
+    gates, agents = int(events.get("gate-seconds", 0)), int(events.get("agent-seconds", 0))
+    unaccounted = max(total - baseline - gates - agents, 0)
+    return ("- Time: total %ds, baseline %ds in %d runs (red baseline runs: %d), gates %ds in %d "
+            "runs, subagents %ds in %d calls, unaccounted %ds"
+            % (total, baseline, runs, red, gates, events.get("gate-runs", 0), agents,
+               events.get("agent-calls", 0), unaccounted))
+
+
+def folder_mb(path):
+    result = subprocess.run(["du", "-sk", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            universal_newlines=True)
+    try:
+        return int(result.stdout.split()[0]) // 1024
+    except (IndexError, ValueError):
+        return 0
+
+
+# The folders and files the plugin creates in <output> and in <output>/verify; anything else
+# is "other": it is named to the person at the end of a run, and never deleted.
+OWN_TOP = ("verify", "run", "specs", "review", "feedback.md", "baseline-parts", "tmp")
+OWN_VERIFY = ("DerivedData", "runs", "authored", "baseline-parts", "swiftlint-cache", "tmp")
+
+
+def other_folders(out):
+    """(path relative to <output>, megabytes) of every folder the plugin did not create."""
+    found = []
+    try:
+        top = sorted(os.listdir(out))
+    except OSError:
+        return found
+    for name in top:
+        path = os.path.join(out, name)
+        if os.path.isdir(path) and name not in OWN_TOP:
+            found.append((name, folder_mb(path)))
+    verify = os.path.join(out, "verify")
+    try:
+        inner = sorted(os.listdir(verify))
+    except OSError:
+        inner = []
+    for name in inner:
+        path = os.path.join(verify, name)
+        if (os.path.isdir(path) and name not in OWN_VERIFY and not name.endswith(".xcresult")
+                and not re.fullmatch(r"mutants-g\d+", name)):
+            found.append(("verify/" + name, folder_mb(path)))
+    return found
+
+
+def disk_limit_mb():
+    try:
+        return int(os.environ.get("IOS_DEV_DISK_LIMIT_MB", "5120"))
+    except ValueError:
+        return 5120
+
+
+def disk_lines(disk):
+    """feedback.md's disk lines (sizes only): DISK is the output folder's MB and other_folders."""
+    size, other = disk[0], sum(mb for _, mb in disk[1])
+    lines = ["- Disk: output %d MB, of it other folders %d MB" % (size, other)]
+    if size > disk_limit_mb():
+        lines.append("- Disk: over the limit of %d MB: `ios-verify cleanup` deletes the plugin's "
+                     "simulators, DerivedData and result bundles" % disk_limit_mb())
+    return lines
+
+
+def report_other_folders(cwd):
+    """Names to the person (stdout), at the end of a run, the folders the plugin did not create."""
+    out = output_dir(cwd)
+    for name, mb in other_folders(out) if out else []:
+        print("ios-dev: a folder the plugin did not create is in the output folder: %s, %d MB "
+              "(left in place; delete it yourself when it is no longer needed)" % (name, mb))
+
+
+def test_totals_line(compare):
+    """The entry's test-count line: numbers only; a smaller or narrower final run is flagged."""
+    if compare is None:
+        return "- Tests: no full gate with a recorded count"
+    if compare["baseline"] is None:
+        return "- Tests: final %d, test count not compared (no baseline count recorded)" % compare["final"]
+    if compare["incomplete"]:
+        return ("- Tests: baseline %d, final %d, test count not compared (a count came from the log, "
+                "not the result bundle)" % (compare["baseline"], compare["final"]))
+    line = "- Tests: baseline %d, final %d, skipped %d -> %d" % (
+        compare["baseline"], compare["final"], compare["baseline_skipped"], compare["final_skipped"])
+    if compare["problem"]:
+        line += " (TESTS MISSING: the final run ran FEWER or fewer kinds of tests than the baseline; bundles lost: %d)" % len(compare["lost"])
+    return line
+
+
+# ---- the run's log and its Unplanned block, built when the run closes
+#
+# Rule: fixed words and numbers only, from what code recorded or the transcripts hold; a rule
+# without its data says "not checked"; nothing here blocks or fails a run. Reason: the entry
+# shows a person how the cycle went and leaves the company, and silence must not read as fine.
+# Accepted cost: a line says what, how often and when, never which file, test or command.
+TIMELINE = "timeline.jsonl"
+LIMITS = {"red gates in a row": 3, "implementer calls per group": 2, "reviewer calls": 2,
+          "identical calls in a row": 10, "silent seconds": 900, "context tokens": 250000,
+          "polling calls": 5, "waiting seconds in the log": 60, "log lines": 24}
+EXIT_WORDS = {0: "passed", 78: "setup error", 124: "timed out"}
+
+
+def note_step(directory, step, result, seconds=0.0):
+    """Adds a finished step of the active run to its timeline: fixed words, a time, a length."""
+    try:
+        if run_active(directory):
+            with state_lock(directory), open(os.path.join(directory, TIMELINE), "a") as handle:
+                handle.write(json.dumps({"at": time.time(), "step": step, "result": result,
+                                         "seconds": round(seconds, 1)}) + "\n")
+    except OSError:
+        pass
+
+
+def content_items(entry):
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [item for item in content if isinstance(item, dict)] if isinstance(content, list) else []
+
+
+def tool_calls(entries, start):
+    """(time, tool name, input) of every tool call in the window, each call id once."""
+    calls, seen = [], set()
+    for stamp, entry in in_window(entries, start):
+        for item in content_items(entry) if entry.get("type") == "assistant" else []:
+            if item.get("type") == "tool_use" and item.get("id") not in seen:
+                seen.add(item.get("id"))
+                calls.append((stamp, item.get("name"), item.get("input") or {}))
+    return calls
+
+
+def silent_gaps(entries, start):
+    """(time, seconds) of long gaps before an assistant message with no tool call running; a gap
+    before any user entry is a person, a background task or a hook, so it does not count."""
+    gaps, pending, last = [], set(), None
+    for stamp, entry in in_window(entries, start):
+        if entry.get("type") not in ("assistant", "user"):
+            continue
+        if (entry["type"] == "assistant" and last is not None and not pending
+                and stamp - last > LIMITS["silent seconds"]):
+            gaps.append((last, stamp - last))
+        for item in content_items(entry):
+            if item.get("type") == "tool_use":
+                pending.add(item.get("id"))
+            elif item.get("type") == "tool_result":
+                pending.discard(item.get("tool_use_id"))
+        last = stamp
+    return gaps
+
+
+def longest_repeat(calls):
+    """(count, time of the first) of the longest row of identical tool calls."""
+    best, count, first, previous = (0, None), 0, None, None
+    for stamp, name, value in calls:
+        key = hash(json.dumps([name, value], sort_keys=True))
+        count, first = (count + 1, first) if key == previous else (1, stamp)
+        previous = key
+        best = max(best, (count, first), key=lambda pair: pair[0])
+    return best
+
+
+HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*\n)(?:.*?\n)??[ \t]*\2[ \t]*(?=\n|$)", re.S)
+COMMAND_PREFIX = ("env", "export", "command", "exec", "time", "if", "then", "else", "do", "while",
+                  "until", "!", "{")
+
+
+def simple_commands(text):
+    """(assignments, words) of each simple command of a shell line. Heredoc bodies and quoted
+    text are data, except what `sh -c` or `eval` is given. ValueError: it cannot be read."""
+    text = HEREDOC.sub(r"\3", text.replace("\\\n", " "))
+    lexer = shlex.shlex(re.sub(r"(?m)^[ \t]*#.*$", "", text), posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+    found, words = [], []
+    for word in list(lexer) + ["\n"]:
+        if word.strip(";&|()\n"):
+            words.append(word)
+            continue
+        assigned = []
+        while words and (words[0] in COMMAND_PREFIX or re.match(r"\w+=", words[0])):
+            assigned.append(words.pop(0))
+        if words or assigned:
+            found.append((assigned, words))
+        shell = os.path.basename(words[0]) if words else ""
+        if shell in ("sh", "bash", "zsh"):
+            for index, option in enumerate(words[1:-1], 1):
+                if re.match(r"-[a-z]*c$", option):
+                    found += simple_commands(words[index + 1])
+                    break
+        elif shell == "eval":
+            found += simple_commands(" ".join(words[1:]))
+        words = []
+    return found
+
+
+def skips_hooks(args):
+    """Whether the arguments of `git commit` hold --no-verify or -n, not as another's value."""
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--":
+            return False
+        elif arg.startswith("--no-ver"):
+            return True
+        elif arg in ("--message", "--file", "--author", "--date", "--template", "--trailer"):
+            skip = True
+        elif re.match(r"-[a-zA-Z]", arg):
+            letters = re.match(r"[^mFCctuS]*", arg[1:]).group(0)
+            if "n" in letters:
+                return True
+            skip = arg[-1] in "mFCct" and len(letters) == len(arg) - 2
+    return False
+
+
+def hook_bypasses(command):
+    """The fixed names of the ways COMMAND steps round the project's git hooks."""
+    try:
+        parts = simple_commands(command)
+    except ValueError:
+        suspect = re.search(r"--no-verify|hookspath|HUSKY=|LEFTHOOK=|SKIP=", command, re.I)
+        return {"possible hook bypass in a command that could not be read"} if suspect else set()
+    found = set()
+    for assigned, words in parts:
+        if any(re.match(r"(HUSKY=0|LEFTHOOK=(0|false)|SKIP=.+)$", item) for item in assigned):
+            found.add("git hooks switched off by HUSKY, LEFTHOOK or SKIP")
+        if not words or os.path.basename(words[0]) != "git":
+            continue
+        args = words[1:]
+        while args and args[0].startswith("-"):
+            option = args.pop(0)
+            if option in ("-c", "-C", "--git-dir", "--work-tree") and args:
+                if args.pop(0).lower().startswith("core.hookspath") and option == "-c":
+                    found.add("hooksPath changed")
+        if args[:1] == ["commit"] and skips_hooks(args[1:]):
+            found.add("commit with --no-verify or -n")
+        keys = [index for index, arg in enumerate(args) if arg.lower() == "core.hookspath"]
+        if (args[:1] == ["config"] and keys and not {"get", "--get", "--get-all"} & set(args)
+                and (len(args) > keys[0] + 1 or {"unset", "--unset", "--unset-all"} & set(args))):
+            found.add("hooksPath changed")
+    return found
+
+
+def is_poll(name, value):
+    if name in ("TaskOutput", "BashOutput"):
+        return True
+    try:
+        return name == "Bash" and any(words[:1] == ["sleep"] for _, words
+                                      in simple_commands(str(value.get("command") or "")))
+    except ValueError:
+        return False
+
+
+class RunFacts:
+    """What the rules and the log read, gathered once when the run closes."""
+
+    def __init__(self, cwd, directory, run, how, transcripts, disk):
+        self.start, self.end, self.how = run["started"], time.time(), how
+        self.transcripts, self.disk = transcripts, disk
+        self.last_session_only = bool(transcripts) and last_session_only(directory, transcripts, self.start)
+        self.top, self.out = git(["rev-parse", "--show-toplevel"], cwd), os.path.dirname(directory)
+        self.compare = run_test_compare(cwd, run)
+        self.base, self.tree = base_of(cwd, run), tree_fingerprint(cwd)
+        self.base_tree = self.base[1]
+        self.records = run_records(self.out)
+        self.gates = [gate for gate in gate_evidence(cwd, directory) if gate["exit"] != SETUP_EXIT]
+        self.open_agents = len(read_json(os.path.join(directory, "agents-open.json")) or {})
+        self.folder = os.path.join(self.out, "specs", run.get("feature") or "-")
+        self.steps = transcript_entries(os.path.join(directory, TIMELINE)) or []
+        try:
+            with open(os.path.join(self.folder, "plan.md")) as handle:
+                self.groups = len(re.findall(r"^## Group \d+\b", handle.read(), re.M))
+        except OSError:
+            self.groups = 0
+
+    def changed(self, since, *patterns):
+        """Whether files changed from the tree SINCE to the current one; None: cannot tell."""
+        names = (tree_git(["diff", "--name-only", since, self.tree, "--"] + list(patterns), self.top)
+                 if since and self.tree else None)
+        return None if names is None else bool(names)
+
+    def calls(self, kind):
+        """The start times of the run's calls of an agent type; None: no agent data at all."""
+        times = [step["at"] - step["seconds"] for step in self.steps if step["step"] == kind]
+        if not times and self.transcripts:
+            times = [agent["first"] for agent in self.transcripts["agents"]
+                     if agent["kind"] == kind and agent["first"] is not None]
+        known = self.transcripts or any(step["step"] in AGENT_TYPES for step in self.steps)
+        return sorted(times) if known else None
+
+    def threads(self):
+        """The entries of the main session and of each subagent; None without a transcript."""
+        if not self.transcripts:
+            return None
+        return [self.transcripts["entries"]] + [a["entries"] for a in self.transcripts["agents"]]
+
+
+def rule_baseline(facts):
+    full = [record for record in facts.records if record.get("kind") == "full"]
+    if not facts.base_tree or not full:
+        return None
+    return [] if any(is_baseline(r, facts.base) for r in full) else [("no baseline run", 1, None)]
+
+
+def rule_critic(facts):
+    """Only when the feature's folder was made in this session: else the plan is another's."""
+    data = facts.transcripts
+    stamps = [stamp for stamp, _ in in_window(data["entries"], 0)] if data else []
+    born = getattr(os.stat(facts.folder), "st_birthtime", None)
+    if not stamps or born is None or born < stamps[0]:
+        return None
+    ran = any(agent["kind"] == "ios-dev:plan-critic" for agent in data["agents"])
+    return [] if ran else [("no plan-critic call", 1, None)]
+
+
+def rule_writers(facts):
+    swift = facts.changed(facts.base_tree, "*.swift")
+    authors, writers = facts.calls("ios-dev:test-author"), facts.calls("ios-dev:implementer")
+    if swift is None or authors is None:
+        return None
+    found = []
+    if swift and not authors:
+        found.append(("Swift changed with no test-author call", 1, None))
+    if swift and not writers:
+        found.append(("Swift changed with no implementer call", 1, None))
+    if authors and writers and writers[0] < authors[0]:
+        found.append(("implementer called before the test-author", 1, writers[0]))
+    return found
+
+
+def rule_reviewer(facts):
+    changed, reviews = facts.changed(facts.base_tree), facts.calls("ios-dev:code-reviewer")
+    if changed is None or reviews is None:
+        return None
+    return [("no code-reviewer call", 1, None)] if changed and not reviews else []
+
+
+def rule_last_gate(facts):
+    swift = facts.changed(facts.gates[-1]["tree"] if facts.gates else facts.base_tree, "*.swift")
+    if swift is None:
+        return None
+    return [("no full gate after the last Swift change", 1, None)] if swift else []
+
+
+def rule_models(facts):
+    if not facts.transcripts:
+        return None
+    return [("%s %s" % (kind, "model unknown" if model == "other" else "not on Opus"), len(group),
+             min(usage["at"] for _, usage in group))
+            for (kind, model), group in sorted(facts.transcripts["kinds"].items())
+            if kind in OPUS_EXPECTED and not model.startswith("claude-opus-")]
+
+
+def rule_tests(facts):
+    compare = facts.compare
+    if compare is None:
+        return None
+    if compare["baseline"] is None or compare["incomplete"]:
+        return [("test count not compared with the baseline", 1, None)]
+    return [(text, count, None) for text, count in (
+        ("tests fewer than the baseline", compare["baseline"] - compare["final"]),
+        ("tests skipped beyond the baseline", compare["final_skipped"] - compare["baseline_skipped"]),
+        ("test bundles lost", len(compare["lost"]))) if count > 0]
+
+
+def rule_red_gates(facts):
+    worst, row = [], []
+    for step in facts.steps:
+        if step["step"] in ("gate", "Stop-hook gate"):
+            row = row + [step["at"]] if step["result"] == "red" else []
+            worst = max(worst, row, key=len)
+    return [("red gates in a row", len(worst), worst[0])] if len(worst) >= LIMITS["red gates in a row"] else []
+
+
+def rule_calls(facts):
+    writers, reviews = facts.calls("ios-dev:implementer"), facts.calls("ios-dev:code-reviewer")
+    if writers is None or (writers and not facts.groups):
+        return None
+    allowed = facts.groups * LIMITS["implementer calls per group"]
+    return [("%s calls, more than %d" % (name, limit), len(times), times[limit])
+            for name, times, limit in (("implementer", writers, allowed),
+                                       ("code-reviewer", reviews, LIMITS["reviewer calls"]))
+            if len(times) > limit]
+
+
+def rule_repeats(facts):
+    threads = facts.threads()
+    if threads is None:
+        return None
+    repeats = [longest_repeat(tool_calls(entries, facts.start)) for entries in threads]
+    return [("identical tool calls in a row", count, at) for count, at in repeats
+            if count >= LIMITS["identical calls in a row"]]
+
+
+def rule_silence(facts):
+    if not facts.transcripts:
+        return None
+    return [("minutes with no task running and no person awaited", seconds // 60, at)
+            for at, seconds in silent_gaps(facts.transcripts["entries"], facts.start)]
+
+
+def rule_context(facts):
+    if not facts.transcripts:
+        return None
+    usages = [usage for _, usage in facts.transcripts["main"].values()]
+    usages += [usage for group in facts.transcripts["kinds"].values() for _, usage in group]
+    over = [usage["at"] for usage in usages if context_of(usage) > LIMITS["context tokens"]]
+    return [("turns with a context over %d tokens" % LIMITS["context tokens"], len(over), min(over))] if over else []
+
+
+def rule_polls(facts):
+    threads = facts.threads()
+    if threads is None:
+        return None
+    polls = sorted(stamp for entries in threads for stamp, name, value in tool_calls(entries, facts.start)
+                   if is_poll(name, value))
+    return [("polling or sleep calls", len(polls), polls[0])] if len(polls) > LIMITS["polling calls"] else []
+
+
+def rule_bypass(facts):
+    threads, found = facts.threads(), {}
+    if threads is None:
+        return None
+    for entries in threads:
+        for stamp, name, value in tool_calls(entries, facts.start):
+            for way in hook_bypasses(str(value.get("command") or "")) if name == "Bash" else ():
+                found.setdefault(way, []).append(stamp)
+    return [(way, len(times), min(times)) for way, times in sorted(found.items())]
+
+
+def rule_test_guard(facts):
+    found = []
+    for result, text in (("refused an edit", "test-guard refusals of an implementer edit"),
+                         ("tests changed", "implementer stops with test files changed")):
+        times = [s["at"] for s in facts.steps if (s["step"], s["result"]) == ("test guard", result)]
+        if times:
+            found.append((text, len(times), times[0]))
+    return found
+
+
+def rule_leftovers(facts):
+    size, others = facts.disk
+    return [(text, count, None) for text, count in (
+        ("output folder MB over the limit of %d" % disk_limit_mb(), size if size > disk_limit_mb() else 0),
+        ("folders the plugin did not create", len(others)),
+        ("subagents still open", facts.open_agents),
+        ("run ended by stop", 1 if facts.how == "run stopped" else 0)) if count]
+
+
+# Each rule gives its findings (text, count, time or None for the run's end), or None: not checked.
+RULES = (("baseline", rule_baseline), ("plan-critic", rule_critic),
+         ("test-author and implementer", rule_writers), ("code-reviewer", rule_reviewer),
+         ("gate after the last Swift change", rule_last_gate), ("reviewer models", rule_models),
+         ("test counts", rule_tests), ("red gates", rule_red_gates), ("agent calls", rule_calls),
+         ("identical tool calls", rule_repeats), ("silent gaps", rule_silence),
+         ("context size", rule_context), ("polling", rule_polls), ("hook bypass", rule_bypass),
+         ("test guard", rule_test_guard), ("leftovers", rule_leftovers))
+
+
+def clock(start, at):
+    minutes = int(at - start) // 60
+    return "+%02d:%02d" % (minutes // 60, minutes % 60) if at >= start else "before"
+
+
+def unplanned_lines(facts):
+    """The Unplanned block: what the cycle did that the plugin does not expect. Report only."""
+    lines, skipped = [], []
+    for name, rule in RULES:
+        try:
+            found = rule(facts)
+        except Exception:  # noqa: BLE001 - an unreadable record is "not checked", never a failure
+            found = None
+        if found is None:
+            skipped.append(name)
+        for text, count, at in found or []:
+            lines.append("- %s: %d at %s" % (text, count, clock(facts.start, at or facts.end)))
+    lines = ["Unplanned:"] + lines if lines else ["Unplanned: none"]
+    return lines + (["- not checked: " + ", ".join(skipped)] if skipped else [])
+
+
+def test_numbers(record):
+    return "".join(", %s %d" % (word, record[key]) for word, key in (
+        ("tests", "total"), ("failed", "failed"), ("skipped", "skipped")) if isinstance(record.get(key), int))
+
+
+def log_lines(facts):
+    """The run in order: +hh:mm, the step, its result, its length and its test counts."""
+    steps, records = [], [r for r in facts.records if isinstance(r.get("finished"), int)]
+    for step in facts.steps:
+        begin, numbers = step["at"] - step["seconds"], ""
+        for record in list(records) if step["step"] in ("gate", "Stop-hook gate") else []:
+            if begin - 1 <= record["finished"] <= step["at"] + 1:
+                records.remove(record)
+                numbers = test_numbers(record) if record.get("kind") == "full" else numbers
+        steps.append((begin, step["step"], step["result"], step["seconds"], numbers))
+    for record in records:
+        seconds = int(record.get("seconds") or 0)
+        name = {"focused": "focused tests", "ui": "UI tests"}.get(record.get("kind"), "full tests")
+        if name == "full tests" and is_baseline(record, facts.base):
+            name = "baseline"
+        elif record["finished"] < facts.start:
+            continue  # another run's
+        steps.append((record["finished"] - seconds, name, EXIT_WORDS.get(record.get("status"), "red"),
+                      seconds, test_numbers(record)))
+    for at, seconds in waits(facts.transcripts["entries"], facts.start) if facts.transcripts else []:
+        if seconds >= LIMITS["waiting seconds in the log"]:
+            steps.append((at, "waiting for the person", "answered", seconds, ""))
+    merged = []
+    for begin, name, result, seconds, numbers in sorted(steps):
+        if merged and merged[-1][1:3] == [name, result]:
+            merged[-1][3:] = [merged[-1][3] + seconds, numbers, merged[-1][5] + 1]
+        else:
+            merged.append([begin, name, result, seconds, numbers, 1])
+    lines = ["- %s %s: %s%s, %ds%s" % (clock(facts.start, begin), name, result,
+                                       " x%d" % times if times > 1 else "", seconds, numbers)
+             for begin, name, result, seconds, numbers, times in merged]
+    half = LIMITS["log lines"] // 2
+    if len(lines) > 2 * half:
+        lines[half:-half] = ["- (steps left out: %d)" % (len(lines) - 2 * half)]
+    if facts.last_session_only:
+        lines.insert(0, "- transcript: last session only, so earlier sessions are not in the counts")
+    return ["Log:"] + lines + ["- %s %s, %ds" % (clock(facts.start, facts.end), facts.how,
+                                                 facts.end - facts.start), "Totals:"]
+
+
+def story_lines(cwd, directory, run, how, transcripts, disk):
+    try:
+        facts = RunFacts(cwd, directory, run, how, transcripts, disk)
+        return unplanned_lines(facts) + log_lines(facts)
+    except Exception:  # noqa: BLE001 - a broken record never fails a run
+        return ["Unplanned: not checked", "Log: not available", "Totals:"]
+
+
 def feedback_entry(cwd, directory, run, how):
-    """The run's feedback entry: counts and group marks only, see EVENTS."""
+    """The run's feedback entry: the Unplanned block, the log, then counts and group marks."""
     events = read_json(os.path.join(directory, "events.json")) or {}
     try:
         with open(os.path.join(directory, LINT_FINDINGS)) as handle:
             lint = sum(1 for line in handle if line.strip())
     except OSError:
         lint = 0
-    lines = ["## %s, %s" % (time.strftime("%Y-%m-%d %H:%M"), how),
-             "- Stop hook: blocks: %d, releases: %d" % (events.get("stop-block", 0),
+    out, feature = output_dir(cwd), (run or {}).get("feature") or ""
+    transcripts, disk = read_transcripts(directory, run), (folder_mb(out), other_folders(out))
+    lines = ["## %s, %s" % (time.strftime("%Y-%m-%d"), how)]
+    lines += story_lines(cwd, directory, run, how, transcripts, disk)
+    lines += ["- Stop hook: blocks: %d, releases: %d" % (events.get("stop-block", 0),
                                                        events.get("stop-release", 0)),
              "- Gate: red gates: %d, gate timeouts: %d" % (events.get("gate-red", 0),
                                                            events.get("gate-timeout", 0)),
              "- Lint findings: %d" % lint,
+             test_totals_line(run_test_compare(cwd, run)),
+             time_line(cwd, run, events) or "- Time: not available",
              "- Review findings: high %d, medium %d, low %d" % tuple(
                  events.get(name, 0) for name in REPORTED)]
-    out, feature = output_dir(cwd), (run or {}).get("feature") or ""
+    lines += transcript_lines(transcripts, run)
+    lines += disk_lines(disk)
     plan = ""
     if out and feature:
         try:
@@ -216,17 +1050,27 @@ FEEDBACK_HEAD = ("# ios-dev feedback\n\nOne entry per finished implement run, ne
 
 
 def write_feedback(cwd, directory, run, how):
+    """Adds the run's entry at the top of feedback.md.
+
+    Rule: it never fails: bytes that are not UTF-8 are replaced, and any other error is one
+    line on stderr. Reason: the entry only reports; a person's edit of the file must not fail
+    `sdd-run end` or keep `sdd-run stop` from stopping. Accepted cost: such bytes come back
+    as U+FFFD, and a failed write loses that run's entry.
+    """
     path = os.path.join(os.path.dirname(directory), "feedback.md")
     try:
-        with open(path) as handle:
-            old = handle.read()
-    except OSError:
-        old = ""
-    if old.startswith(FEEDBACK_HEAD):
-        old = old[len(FEEDBACK_HEAD):]
-    with open(path, "w") as handle:
-        handle.write(FEEDBACK_HEAD + feedback_entry(cwd, directory, run, how) +
-                     ("\n" + old if old else ""))
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                old = handle.read()
+        except FileNotFoundError:
+            old = ""
+        if old.startswith(FEEDBACK_HEAD):
+            old = old[len(FEEDBACK_HEAD):]
+        entry = feedback_entry(cwd, directory, run, how)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(FEEDBACK_HEAD + entry + ("\n" + old if old else ""))
+    except Exception as error:  # noqa: BLE001 - reporting never fails a run
+        sys.stderr.write("sdd-run: feedback.md not written (%s: %s)\n" % (type(error).__name__, error))
 
 
 GATE_LOCK_HELD = "IOS_DEV_GATE_LOCK_HELD"
@@ -267,19 +1111,87 @@ def command_gate(cwd, args):
         sys.exit(2)
     directory = require_state(cwd)
     with gate_lock(directory):
+        before, started = tree_fingerprint(cwd), time.time()
         status = subprocess.call(args, cwd=cwd, env=dict(os.environ, **{GATE_LOCK_HELD: directory}))
+        seconds, tree = time.time() - started, tree_fingerprint(cwd)
+        if "--fix" not in args and swift_moved(cwd, before, tree):
+            tree = before
         write_json(os.path.join(directory, "gate.json"),
-                   {"exit": status, "tree": tree_fingerprint(cwd),
-                    "command": " ".join(args), "finished": time.time()})
+                   {"exit": status, "tree": tree, "command": shlex.join(args), "finished": time.time()})
+        note_red_gate(directory, status, started)
+        bump(directory, "gate-seconds", round(seconds, 1))
+        bump(directory, "gate-runs")
+        note_step(directory, "gate", EXIT_WORDS.get(status, "red"), seconds)
     count_gate(directory, status)
     sys.exit(status)
 
 
+# Rule: exit 78 from the full gate is a setup error (ios-verify's SETUP_EXIT): the gate
+# could not run because of configuration. Reason: it is not a red gate to repair, and
+# it must never count as a pass. Accepted cost: a command of the project that exits 78
+# for another reason is told as a setup problem when it is run as the hook's gate;
+# ios-verify itself never passes a project gate's own status through (it reports 1).
+SETUP_EXIT = 78
+
+
+RED_GATES = "red-gates.json"  # [started, finished] of the last red gates, oldest first
+
+
+def note_red_gate(directory, status, started):
+    """Keeps the time window of a gate that exited non-zero (see gate_evidence)."""
+    if status == 0:
+        return
+    path = os.path.join(directory, RED_GATES)
+    with state_lock(directory):
+        windows = read_json(path)
+        windows = windows[-49:] if isinstance(windows, list) else []
+        write_json(path, windows + [[started, time.time()]])
+
+
+def inside_red_gate(directory):
+    """A test: whether a record's whole-second `finished` falls inside a recorded red gate."""
+    data = read_json(os.path.join(directory, RED_GATES))
+    windows = [w for w in (data if isinstance(data, list) else [])
+               if isinstance(w, list) and len(w) == 2]
+    return lambda finished: any(int(begin) <= finished <= end for begin, end in windows)
+
+
 def count_gate(directory, status):
-    if status != 0:
+    if status not in (0, SETUP_EXIT):
         bump(directory, "gate-red")
     if status == 124:
         bump(directory, "gate-timeout")
+
+
+def command_agent_time(_cwd, _args):
+    """SubagentStart and SubagentStop hooks: adds the subagent's seconds and call to the run's
+    counters and its step to the run's log while a run is active: numbers and an AGENT_TYPES name.
+
+    Rule: it never fails and never blocks. Reason: a timing note must not stop a subagent.
+    Accepted cost: a subagent that never stops (a crash) is not counted.
+    """
+    try:
+        event = json.load(sys.stdin)
+        cwd = event.get("cwd") or os.getcwd()
+        directory = state_dir(cwd)
+        if directory is None or not run_active(directory):
+            return
+        note_transcript(directory, event)
+        path = os.path.join(directory, "agents-open.json")
+        key, began = event.get("agent_id") or "", None
+        with state_lock(directory):
+            opened = read_json(path) or {}
+            if event.get("hook_event_name") == "SubagentStart":
+                opened[key] = time.time()
+            else:
+                began = opened.pop(key, None)
+            write_json(path, opened)
+        if began is not None:
+            bump(directory, "agent-seconds", round(time.time() - began, 1))
+            bump(directory, "agent-calls")
+            note_step(directory, agent_name(event.get("agent_type")), "finished", time.time() - began)
+    except Exception:  # noqa: BLE001 - a timing note never fails a subagent
+        return
 
 
 def command_stop(cwd, args):
@@ -291,10 +1203,167 @@ def command_stop(cwd, args):
     run = read_json(os.path.join(directory, "run.json")) or {}
     if run.get("state") == "active":
         write_feedback(cwd, directory, run, "run stopped")
+        report_other_folders(cwd)
         run["stopped_tree"] = tree_fingerprint(cwd)
     run["state"] = "stopped: " + reason
     write_json(os.path.join(directory, "run.json"), run)
     print(run["state"])
+
+
+def run_records(out):
+    """The test-run evidence ios-verify keeps (<output>/verify/runs/<n>-<kind>/run.json), in order."""
+    base = os.path.join(out, "verify", "runs")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    records = (read_json(os.path.join(base, name, "run.json")) for name in names)
+    return [record for record in records if isinstance(record, dict)]
+
+
+def swift_moved(cwd, before, after):
+    """Whether Swift changed between two trees.
+
+    Rule: a gate during which Swift changed counts for the tree it started on. Reason: the
+    gate runs in the background, and an edit made meanwhile was never built or tested.
+    Accepted cost: a gate that generates Swift into the project runs twice; another
+    file it writes (a report, a resolved package list) does not count.
+    """
+    return bool(before and after and before != after
+                and tree_git(["diff", "--name-only", before, after, "--", "*.swift"], cwd) != "")
+
+
+def gate_evidence(cwd, directory):
+    """Every full gate on record, oldest first, as {"exit", "tree", "finished"}: the one
+    `sdd-run gate` or the Stop hook recorded, and each full ios-verify run's own evidence.
+
+    Rule: a direct `ios-verify --ui` whose UI tests failed is no evidence, for or against.
+    Reason: it did not exit 0, and implement runs it after the gate as runtime evidence,
+    where red UI tests must not undo the green gate. Accepted cost: none known.
+
+    Rule: a run record that finished inside a recorded gate that exited non-zero is no
+    evidence. Reason: a project's gate that runs ios-verify and then fails (coverage, a
+    script) ended red, and its inner green run let the run end. Accepted cost: a record
+    times only whole seconds, so a run that finished in the second the red gate began is
+    dropped too; the next full gate counts again.
+    """
+    top, found = git(["rev-parse", "--show-toplevel"], cwd), []
+    in_red = inside_red_gate(directory)
+    for record in run_records(os.path.dirname(directory)):
+        if in_red(record.get("finished") or 0):
+            continue
+        if record.get("kind") == "full":
+            tree, start = record.get("tree"), record.get("start_tree")
+            found.append({"exit": record.get("status"), "finished": record.get("finished") or 0,
+                          "tree": start if swift_moved(cwd, start, tree) else tree})
+        elif record.get("kind") == "ui" and record.get("status") != 0 and found:
+            found.pop()
+    gate = read_json(os.path.join(directory, "gate.json"))
+    if gate and is_gate(top, gate.get("command", "")):
+        found.append({"exit": gate.get("exit"), "tree": gate.get("tree"),
+                      "finished": gate.get("finished") or 0})
+    return sorted(found, key=lambda item: item["finished"])
+
+
+def next_gate(cwd, directory, run):
+    """The exact command that gives the missing proof."""
+    top = git(["rev-parse", "--show-toplevel"], cwd)
+    if not ios_project(top):
+        command = (read_json(os.path.join(directory, "gate.json")) or {}).get("command", "")
+        return "sdd-run gate -- " + (command if command and is_gate(top, command)
+                                     else "<the project's gate command>")
+    base = plan_base(cwd, run)
+    own = re.search(r"^[ \t]*gate_command[ \t]*=[ \t]*\S", source_text(top, "ios-verify.conf"), re.M)
+    return "sdd-run gate -- ios-verify" + (" --base " + base if base and not own else "")
+
+
+def gate_missing(cwd, directory, run, now):
+    """None when the newest full gate on the current tree NOW exited 0, else what is wrong.
+
+    Rule: no run ends without that proof. Reason: "run ended" is read as "done", and only the
+    Stop hook checked the gate, which a run closed before the stop never met. Accepted cost:
+    failures the baseline already had keep the gate red, so such a run ends with `sdd-run stop`.
+    """
+    known = gate_evidence(cwd, directory)
+    here = [item for item in known if now and item["tree"] == now]
+    if here and here[-1]["exit"] == 0:
+        return None
+    last = read_json(os.path.join(directory, "gate.json"))
+    if here and here[-1]["exit"] == SETUP_EXIT:
+        why = "the last full gate was a setup error (exit %d), so nothing was verified" % SETUP_EXIT
+    elif here:
+        why = "the last full gate on this tree exited %s" % here[-1]["exit"]
+    elif not now:
+        why = "git cannot read the project's tree (`git add -A --dry-run` shows why)"
+    elif last and not is_gate(git(["rev-parse", "--show-toplevel"], cwd), last.get("command", "")):
+        why = "the last recorded command is not the full gate"
+    elif any(item["finished"] >= int(run.get("started") or 0) for item in known):
+        why = "the project changed since the last full gate"
+    else:
+        why = "no full gate has run in this run"
+    return ("a full gate that exited 0 on the current tree: %s. Next: `%s`. If it cannot pass: `%s`"
+            % (why, next_gate(cwd, directory, run), ESCAPE))
+
+
+def run_test_compare(cwd, run, tree=None):
+    """What the last passing full gate (on TREE, else on the newest gated tree) ran against the
+    baseline (the last full run on the Base commit with clean tracked files, is_baseline), from
+    the evidence ios-verify keeps: a dict, or None with no passing full gate.
+
+    Keys: baseline and final totals (baseline None: not recorded), skipped counts, the test
+    bundles the baseline had and the final run lost, and `problem`: fewer tests, more skipped
+    tests or a lost bundle.
+
+    Rule: the baseline is only a full run ios-verify recorded on the Base commit. Reason: a
+    hand-written number or a focused run would let a smaller suite pass as the same one.
+    Accepted cost: with no recorded baseline nothing is compared, and it is said so; test ids
+    are not kept, so missing tests are named by bundle where the .xctestrun gave them.
+    """
+    top, out = git(["rev-parse", "--show-toplevel"], cwd), output_dir(cwd)
+    if top is None or out is None or not (run or {}).get("feature"):
+        return None
+    base = base_of(cwd, run)
+    known = [] if tree else gate_evidence(cwd, os.path.join(out, "run"))
+    tree = tree or (known[-1]["tree"] if known else None)
+    baseline = final = None
+    for record in run_records(out):
+        if record.get("kind") != "full" or not isinstance(record.get("total"), int):
+            continue
+        if is_baseline(record, base):
+            baseline = record
+        if record.get("status") == 0 and tree and record.get("tree") == tree:
+            final = record
+    if final is None:
+        return None
+    result = {"final": final["total"], "final_skipped": final.get("skipped") or 0,
+              "baseline": None, "baseline_skipped": 0, "lost": [], "problem": False,
+              "incomplete": False}
+    if baseline is not None:
+        lost = sorted(set(baseline.get("bundles") or []) - set(final.get("bundles") or []))
+        result.update(baseline=baseline["total"], baseline_skipped=baseline.get("skipped") or 0,
+                      lost=lost)
+        # A count from the log's summaries (a hung xcodebuild) misses skipped tests.
+        result["incomplete"] = False in (baseline.get("complete"), final.get("complete"))
+        result["problem"] = not result["incomplete"] and bool(
+            final["total"] < baseline["total"] or lost or
+            result["final_skipped"] > result["baseline_skipped"])
+    return result
+
+
+def tests_missing_text(compare):
+    text = ("tests missing: not done: the last full gate ran %d tests (%d skipped), the baseline "
+            "ran %d (%d skipped)" % (compare["final"], compare["final_skipped"],
+                                     compare["baseline"], compare["baseline_skipped"]))
+    if compare["lost"]:
+        text += "; bundles missing: " + ", ".join(compare["lost"])
+    return text + "; test ids are not recorded, so the missing ones cannot be named"
+
+
+def tests_explained(decisions, compare):
+    """The line `Test count: <baseline> -> <final>: <why>` of decisions.md with this run's own
+    numbers: its diff removed or moved the tests (say which), or the person confirmed it."""
+    return bool(re.search(r"^Test count: %d -> %d:[ \t]*\S" % (compare["baseline"], compare["final"]),
+                          decisions or "", re.M))
 
 
 def plan_field(plan_text, name):
@@ -302,11 +1371,12 @@ def plan_field(plan_text, name):
     return match.group(1) if match else None
 
 
-def missing_records(cwd, run):
+def missing_records(cwd, run, check_tests=True, tree=None):
     """The feature records a finished run must leave, as a list of what is missing.
 
     <output>/specs/<feature>/decisions.md holds at least one decision (`## D-1 ...`);
-    <output>/specs/<feature>/retro.md holds 1 to 3 rule proposals (`- R-1 ...`); the
+    <output>/specs/<feature>/retro.md holds 1 to 3 rule proposals (`- R-1 ...`) or, for
+    zero, the explicit line `- None: <why>`; the
     plan names its requirements layer (`Requirements layer: <path>` or `none ...`),
     a path in the project, and that path changed since the plan's Base (committed or
     not).
@@ -334,10 +1404,21 @@ def missing_records(cwd, run):
         missing.append("%s/decisions.md has no decision (## D-1 ...)" % folder)
     retro = read("retro.md")
     proposals = len(re.findall(r"^- R-\d+", retro or "", re.M))
+    none_line = bool(re.search(r"^- None\b", retro or "", re.M))
     if retro is None:
-        missing.append("%s/retro.md (the retro: metrics and 1 to 3 rule proposals - R-1 ...)" % folder)
-    elif not 1 <= proposals <= 3:
-        missing.append("%s/retro.md needs 1 to 3 proposals (- R-1 ...), has %d" % (folder, proposals))
+        missing.append("%s/retro.md (the retro: metrics and 0 to 3 rule proposals - R-1 ..., "
+                       "or the line `- None: <why>` for zero)" % folder)
+    elif none_line and proposals:
+        missing.append("%s/retro.md has a none line and a proposal: keep one of them" % folder)
+    elif not none_line and not 1 <= proposals <= 3:
+        missing.append("%s/retro.md needs 0 to 3 proposals: - R-1 ... (1 to 3), or the line "
+                       "`- None: <why>` for zero; it has %d" % (folder, proposals))
+    compare = run_test_compare(cwd, run, tree) if check_tests else None
+    if compare and compare["problem"] and not tests_explained(decisions, compare):
+        missing.append("%s. Add a line `Test count: %d -> %d: <why>` to %s/decisions.md (tests the "
+                       "diff removed or moved, say which; or the person confirmed the smaller "
+                       "suite)" % (tests_missing_text(compare), compare["baseline"],
+                                   compare["final"], folder))
     plan = read("plan.md") or ""
     layer = plan_field(plan, "Requirements layer")
     if layer is None:
@@ -360,13 +1441,27 @@ def missing_records(cwd, run):
 def command_end(cwd, _args):
     directory = require_state(cwd)
     run = read_json(os.path.join(directory, "run.json"))
-    if run is not None and run.get("state", "active") == "active":
-        missing = missing_records(cwd, run)
+    # Rule: `end` after `stop` changes nothing. Reason: run.json keeps the stopped tree, which
+    # spares that red tree the Stop hook's gate; deleting it gated the tree again. Accepted
+    # cost: a stopped run stays in run.json until the next `sdd-run start`.
+    if run is not None and run.get("state", "active") != "active":
+        print("implement run already %s; nothing to end" % run.get("state"))
+        return
+    if run is not None:
+        now = tree_fingerprint(cwd)
+        gate = gate_missing(cwd, directory, run, now)
+        missing = ([gate] if gate else []) + missing_records(cwd, run, tree=now)
         if missing:
             sys.stderr.write("sdd-run: the run cannot end yet, missing:\n- " +
                              "\n- ".join(missing) + "\n")
             sys.exit(1)
         write_feedback(cwd, directory, run, "run ended")
+        print(test_totals_line(run_test_compare(cwd, run)))
+        report_other_folders(cwd)
+        # The proof outlives gate.json, so the stop after the report gates nothing twice.
+        if ios_project(git(["rev-parse", "--show-toplevel"], cwd)):
+            write_json(os.path.join(directory, "green.json"), {"tree": now})
+            write_json(os.path.join(directory, "stop-blocks.json"), {"count": 0})
     for name in ("run.json", "gate.json"):
         try:
             os.remove(os.path.join(directory, name))
@@ -414,10 +1509,44 @@ def missing_evidence(cwd):
     if gate.get("tree") != tree_fingerprint(cwd):
         return "the code changed since the last passing gate."
     # The records describe a finished feature; `sdd-run end` still asks for them.
-    missing = [] if open_tasks(cwd, run) else missing_records(cwd, run)
+    # The test-count check is `sdd-run end`'s and a once-per-tree notice (tests_missing_notice),
+    # never a block here: a stop blocked again and again for it would loop.
+    missing = [] if open_tasks(cwd, run) else missing_records(cwd, run, check_tests=False)
     if missing:
         return "the gate passed, but the feature records are missing: " + "; ".join(missing) + "."
     return None
+
+
+def tests_missing_notice(cwd):
+    """Tells the person once per tree that the last full gate ran fewer tests than the baseline.
+
+    Rule: a message with exit 0, once per tree. Reason: the verdict is the person's to weigh,
+    and a block per stop would loop the turn; `sdd-run end` still refuses until the
+    `Test count:` line is written. Accepted cost: the turn can end with the notice only.
+    """
+    directory = state_dir(cwd)
+    run = read_json(os.path.join(directory or "", "run.json"))
+    if directory is None or run is None or run.get("state", "active") != "active":
+        return
+    compare = run_test_compare(cwd, run)
+    if not compare or not compare["problem"]:
+        return
+    folder = os.path.join(os.path.dirname(directory), "specs", run.get("feature") or "-")
+    try:
+        with open(os.path.join(folder, "decisions.md")) as handle:
+            decisions = handle.read()
+    except OSError:
+        decisions = ""
+    if tests_explained(decisions, compare):
+        return
+    tree = tree_fingerprint(cwd)
+    marker = os.path.join(directory, "tests-missing.json")
+    if (read_json(marker) or {}).get("tree") == tree:
+        return
+    write_json(marker, {"tree": tree})
+    print(json.dumps({"systemMessage": "ios-dev: " + tests_missing_text(compare) + ". The run "
+                      "cannot end until `Test count: <baseline> -> <final>: <why>` is in "
+                      "decisions.md."}))
 
 
 STOP_BLOCK_LIMIT = 3
@@ -425,9 +1554,6 @@ STOP_BLOCK_LIMIT = 3
 # one, since ios-verify cannot build it.
 PROJECT_MARKERS = ("project.yml", "ios-verify.conf")
 STOP_GATE_LIMIT_MAX = 1100  # under the hook's 1200 s timeout, with room for git
-# ios-verify words that make a run something other than the full gate.
-NOT_FULL_GATE = ("--only-testing", "lint", "baseline", "checks", "destination", "run-sim",
-                 "watch", "result", "cleanup", "lint-hook", "output-dir", "session-start")
 
 
 def ios_project(top):
@@ -513,6 +1639,72 @@ def run_stop_gate(top, directory, limit):
             return 124, log
 
 
+def setup_reason(log):
+    """The reason and the fix lines ios-verify printed for a setup error, from the gate log."""
+    try:
+        with open(log, errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return ""
+    found = re.findall(r"^ios-verify: (?:setup error|fix): .*$", text, re.M)
+    return " ".join(line[len("ios-verify: "):] for line in found[-2:])
+
+
+def setup_release(reason="", log=""):
+    """Ends the Stop hook on a setup error with a message for the person.
+
+    Rule: a setup error never blocks the turn, in an implement run either, and never counts
+    as green. Reason: the person, not the model, fixes the configuration; a block would
+    repeat without limit. Accepted cost: the turn ends unverified; `sdd-run end` refuses.
+    """
+    print(json.dumps({"systemMessage": "ios-dev: the gate could not run because of configuration, "
+                      "not because the build or the tests failed. %s The tree was not verified; an "
+                      "implement run cannot end until a gate has run.%s"
+                      % (reason or "Run `ios-verify` to see the reason and the ios-verify.conf line "
+                         "that fixes it.", log)}))
+    sys.exit(0)
+
+
+def block(reason):
+    """Blocks a Stop or SubagentStop: {"decision": "block", "reason": REASON} on stdout, exit 0.
+
+    Rule: these hooks never block with exit 2. Reason: Claude Code reads an exit 2 with a blank
+    stdout and "No such file" or "can't open" on stderr as a missing script, a non-blocking error
+    (hooks docs, "Exit code 2"), and compiler logs and Python errors hold those words, so the
+    block failed open. Accepted cost: none known.
+    """
+    print(json.dumps({"decision": "block", "reason": reason}))
+    sys.exit(0)
+
+
+EDITS = "edits.tsv"  # <session id> TAB <path>: Swift files Claude wrote or edited (ios-verify lint-hook)
+
+
+def session_edits(directory, session):
+    """The Swift paths this session wrote or edited, as the PostToolUse hook recorded them."""
+    try:
+        with open(os.path.join(directory, EDITS), encoding="utf-8", errors="replace") as handle:
+            rows = [line.rstrip("\n").split("\t", 1) for line in handle]
+    except OSError:
+        return []
+    return sorted({row[1] for row in rows if len(row) == 2 and row[0] == session and row[1]})
+
+
+def forget_edits(directory, session):
+    """Drops this session's recorded edits: they were gated green, or the hook gave up on them."""
+    path = os.path.join(directory, EDITS)
+    with state_lock(directory):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                keep = [line for line in handle if line.split("\t", 1)[0] != session]
+        except OSError:
+            return
+        handle, scratch = tempfile.mkstemp(prefix=".write-", dir=directory)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.writelines(keep)
+        os.replace(scratch, path)
+
+
 def tail(path, lines=15):
     try:
         with open(path, errors="replace") as handle:
@@ -531,36 +1723,71 @@ def full_gate(command):
     """
     if command == "Stop hook gate":
         return True
-    words = command.split()
-    return (bool(words) and os.path.basename(words[0]) == "ios-verify"
-            and not any(word in NOT_FULL_GATE for word in words[1:]))
+    words = command_words(command)
+    # ios-verify takes a subcommand only as its first word; without one it is the gate.
+    return (is_ios_verify(words) and "--only-testing" not in words
+            and (len(words) == 1 or words[1].startswith("--") and words[1] != "--help"))
 
 
-def stop_gate(top, lock=None, limit=None):
+def command_words(command):
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return []
+
+
+def is_ios_verify(words):
+    return bool(words) and os.path.basename(words[0]) == "ios-verify"
+
+
+def is_gate(top, command):
+    """Whether a recorded command is the project's full gate: full_gate in an iOS project;
+    elsewhere any command but a narrower ios-verify run, for only the project knows its gate."""
+    return full_gate(command) or not (ios_project(top) or is_ios_verify(command_words(command)))
+
+
+def stop_gate(top, lock=None, limit=None, session=""):
     """The Stop hook's own gate in an iOS project: None to go on, else exits.
 
-    It runs the gate when a Swift file changed since the last green gate (or, during
-    an implement run, when no gate passed on the current tree), so the guard holds
-    with the Bash tool denied. A red tree is gated once; later stops reuse its result.
-    With another gate running it waits for that one and looks again, inside one limit.
+    Outside an implement run it runs the gate when a Swift file this session wrote or edited
+    differs from the last green gate; during a run, when any Swift file changed since then or
+    no gate passed on the current tree, so the guard holds with the Bash tool denied. A red
+    tree is gated once; later stops reuse its result. With another gate running it waits for
+    that one and looks again, inside one limit.
+
+    Rule: outside a run only this session's own Swift edits are gated. Reason: a question-only
+    turn beside someone's uncommitted work, or after a pull or a branch switch, cost a full
+    gate (minutes in a large app) and told Claude to fix code it was not asked to touch.
+    Accepted cost: Swift changed outside a run through Bash (sed, a generator) is not gated.
     """
     directory = state_dir(top)
     now = tree_fingerprint(top)
     if directory is None or now is None:
         return
+    active = run_active(directory)
+    edits = [] if active else session_edits(directory, session)
+    if not active and not edits:
+        return
     gate_path = os.path.join(directory, "gate.json")
     green_path = os.path.join(directory, "green.json")
     blocks_path = os.path.join(directory, "stop-blocks.json")
     gate = read_json(gate_path)
-    if gate and not full_gate(gate.get("command", "")):
+    # Rule: a recorded setup error is never reused for a tree. Reason: its cause (a missing
+    # tool, a simulator) can be fixed outside the tree. Accepted cost: each stop tries again.
+    if gate and (gate.get("exit") == SETUP_EXIT or not full_gate(gate.get("command", ""))):
         gate = None
     if gate and gate.get("exit") == 0 and gate.get("tree") == now:
         write_json(blocks_path, {"count": 0})
+        forget_edits(directory, session)
         return
     green = read_json(green_path) or {}
     since = green.get("tree") or git(["rev-parse", "HEAD^{tree}"], top)
-    changed = git(["diff", "--name-only", since, now, "--", "*.swift"], top) if since else "?"
-    if not changed and not run_active(directory):
+    # A diff git cannot read (a tree whose objects are gone) counts as a change: fail closed.
+    paths = [":(literal)" + path for path in edits] or ["*.swift"]
+    changed = (tree_git(["diff", "--name-only", since, now, "--"] + paths, top)
+               if since else None)
+    if changed == "" and not active:
+        forget_edits(directory, session)
         return
     # Rule: the tree a run was stopped on is not gated; the owner sees the reason
     # instead. Reason: `sdd-run stop` already reports a red or unfinished tree (Q-90).
@@ -580,46 +1807,64 @@ def stop_gate(top, lock=None, limit=None):
         lock = gate_lock(directory, limit)
         if lock:
             with lock:
-                return stop_gate(top, lock, max(limit - (time.time() - started), 1))
+                return stop_gate(top, lock, max(limit - (time.time() - started), 1), session)
         status, running = 124, True
     else:
+        gate_started = time.time()
         status, log = run_stop_gate(top, directory, limit)
+        bump(directory, "gate-seconds", round(time.time() - gate_started, 1))
+        bump(directory, "gate-runs")
         write_json(gate_path, {"exit": status, "tree": now, "command": "Stop hook gate",
                                "finished": time.time()})
+        note_red_gate(directory, status, gate_started)
         count_gate(directory, status)
+        note_step(directory, "Stop-hook gate", EXIT_WORDS.get(status, "red"), time.time() - gate_started)
     if status == 0:
         write_json(green_path, {"tree": now})
         write_json(blocks_path, {"count": 0})
+        forget_edits(directory, session)
         return
+    if status == SETUP_EXIT and not running:
+        write_json(blocks_path, {"count": 0})
+        setup_release(setup_reason(log), " Log: " + log)
     count = (read_json(blocks_path) or {}).get("count", 0) + 1
     verdict = "gate timed out: not done" if status == 124 else "gate red: not done"
+    if status == 124 and not running:
+        # A gate longer than this hook's limit finishes in the background instead:
+        # the hook reuses a green result recorded for the same tree.
+        verdict += (" (a gate that needs longer than the hook's limit: run it in the background "
+                    "with `sdd-run gate -- ios-verify` and finish after it passes; the next stop "
+                    "reuses its result)")
     if running:
         verdict = "another gate is still running: not done"
     if count > STOP_BLOCK_LIMIT:
         write_json(blocks_path, {"count": 0})
         bump(directory, "stop-release")
+        note_step(directory, "Stop hook", "released")
+        # Outside a run the released edits are dropped, so later turns that edit no Swift are
+        # not blocked three more times on the same red tree; a new edit is gated again.
+        if not active:
+            forget_edits(directory, session)
         print(json.dumps({"systemMessage": "ios-dev: %s. The Stop hook blocked %d stops in a row "
                           "and let this one through; the gate is still failing (exit %s). "
                           "Log: %s" % (verdict, STOP_BLOCK_LIMIT, status, log)}))
         sys.exit(0)
     write_json(blocks_path, {"count": count})
     bump(directory, "stop-block")
+    note_step(directory, "Stop hook", "blocked")
     if running:
-        sys.stderr.write("ios-dev: %s. The Stop hook waited for it and ran no gate of its own. Let "
-                         "it finish or stop it (block %d of %d).\n" % (verdict, count, STOP_BLOCK_LIMIT))
-        sys.exit(2)
-    sys.stderr.write("ios-dev: %s (exit %s). The Stop hook ran the project's gate because "
-                     "Swift changed since the last green gate. Last lines:\n%s\nLog: %s\n"
-                     "Fix the cause; the hook runs the gate again at the next stop "
-                     "(block %d of %d).\n" % (verdict, status, tail(log), log, count,
-                                              STOP_BLOCK_LIMIT))
-    sys.exit(2)
+        block("ios-dev: %s. The Stop hook waited for it and ran no gate of its own. Let "
+              "it finish or stop it (block %d of %d)." % (verdict, count, STOP_BLOCK_LIMIT))
+    block("ios-dev: %s (exit %s). The Stop hook ran the project's gate because "
+          "Swift changed since the last green gate. Last lines:\n%s\nLog: %s\n"
+          "Fix the cause; the hook runs the gate again at the next stop "
+          "(block %d of %d)." % (verdict, status, tail(log), log, count, STOP_BLOCK_LIMIT))
 
 
 def command_stop_hook(cwd, args):
-    """Fails closed: an error blocks the stop once, then lets it through with a
-    message for the owner, so a broken setting neither passes "done" in silence (exit
-    1 is a non-blocking hook error) nor loops."""
+    """Fails closed: an error blocks the stop once (block(), never exit 2: the error text may
+    hold "No such file"), then lets it through with a message for the owner, so a broken
+    setting neither passes "done" in silence (exit 1 is a non-blocking hook error) nor loops."""
     try:
         event = json.load(sys.stdin)
     except ValueError:
@@ -634,8 +1879,7 @@ def command_stop_hook(cwd, args):
         if event.get("stop_hook_active"):
             print(json.dumps({"systemMessage": reason}))
             sys.exit(0)
-        sys.stderr.write(reason + " Fix the cause or tell the owner.\n")
-        sys.exit(2)
+        block(reason + " Fix the cause or tell the owner.")
 
 
 def stop_hook(event):
@@ -645,10 +1889,19 @@ def stop_hook(event):
     if waiting_for_work(event):
         return
     top = git(["rev-parse", "--show-toplevel"], cwd)
+    try:
+        note_transcript(state_dir(cwd), event)
+    except Exception:  # noqa: BLE001 - a note about the transcript never blocks a stop
+        pass
     if top and ios_project(top):
-        stop_gate(top)
+        stop_gate(top, session=str(event.get("session_id") or ""))
+    directory = state_dir(cwd)
+    if (directory and run_active(directory) and
+            (read_json(os.path.join(directory, "gate.json")) or {}).get("exit") == SETUP_EXIT):
+        setup_release()
     missing = missing_evidence(cwd)
     if missing is None:
+        tests_missing_notice(cwd)
         return
     if missing.startswith("the gate passed"):
         message = "ios-dev: an implement run is active and " + missing + " Write them, then report."
@@ -661,19 +1914,41 @@ def stop_hook(event):
                     "` and report the evidence.")
     else:
         message += " After three failed repairs: `" + ESCAPE + "`."
-    sys.stderr.write(message + "\n")
-    sys.exit(2)
+    note_step(directory, "Stop hook", "blocked")
+    block(message)
 
 
 IMPLEMENTER = "ios-dev:implementer"
 
 
-def is_test(out, path):
+# Rule: a file named `...Test.swift` or `...Spec.swift` outside a test folder is a test only
+# when its text imports XCTest, Testing or Quick. Reason: ProductSpec.swift in an app
+# target is production code, and refusing it would lock the implementer out of it.
+# Accepted cost: a test file of that name with no such import is not guarded by its name.
+SIGNAL_SUFFIXES = ("Test.swift", "Spec.swift")
+TEST_IMPORT = re.compile(
+    r"^[ \t]*(?:(?:@\w+(?:\([^)\n]*\))?|public|package|internal|fileprivate|private)[ \t]+)*"
+    r"import[ \t]+(?:(?:class|struct|enum|protocol|typealias|func|let|var)[ \t]+)?"
+    r"(?:XCTest|Testing|Quick)\b", re.M)
+
+
+def source_text(top, path):
+    """The text of a file in the working tree, "" when there is none."""
+    try:
+        with open(os.path.join(top, path), errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def is_test(out, path, text=None):
     """A path in the repository that holds a test: in a folder named `...Tests`, a file
-    named `...Tests.swift`, or one the test author wrote (it has a snapshot)."""
+    named `...Tests.swift`, one named `...Test.swift` or `...Spec.swift` whose text
+    (TEXT) imports a test framework, or one the test author wrote (it has a snapshot)."""
     folders, name = os.path.split(path)
     return (any(re.search(r"(^t|T)ests$", folder) for folder in folders.split(os.sep))
             or name.endswith("Tests.swift")
+            or name.endswith(SIGNAL_SUFFIXES) and bool(TEST_IMPORT.search(text or ""))
             or bool(out) and os.path.isfile(os.path.join(out, "verify", "authored", path)))
 
 
@@ -704,10 +1979,17 @@ def command_test_guard(_cwd, _args):
             folder = os.path.dirname(folder)
         top = git(["rev-parse", "--show-toplevel"], folder)
         path = os.path.relpath(target, os.path.realpath(top)) if top else None
-        if path and is_test(output_dir(top), path):
+        # The new text and the file on disk both count: a Write that drops the import
+        # from a test must not step round the guard.
+        edit = event.get("tool_input") or {}
+        text = "%s\n%s" % (edit.get("content") or "", edit.get("new_string") or "")
+        if path and path.endswith(SIGNAL_SUFFIXES):
+            text += "\n" + source_text(top, path)
+        if path and is_test(output_dir(top), path, text):
             sys.stderr.write("ios-dev: the implementer never changes a test, and %s is one. Make "
                              "your code pass it; if the test looks wrong, stop and report the "
                              "test, the spec line and why.\n" % path)
+            note_step(state_dir(top) or "", "test guard", "refused an edit")
             sys.exit(2)
         return
     top, directory = git(["rev-parse", "--show-toplevel"], cwd), state_dir(cwd)
@@ -715,7 +1997,7 @@ def command_test_guard(_cwd, _args):
         return
     note = os.path.join(directory, "test-guard-%s.json"
                         % re.sub(r"\W", "_", event.get("agent_id") or ""))
-    now = tree_fingerprint(top)
+    now = tree_fingerprint(top, keep_blobs=kind == "SubagentStart")
     if kind == "SubagentStart":
         write_json(note, {"tree": now})
         return
@@ -724,24 +2006,31 @@ def command_test_guard(_cwd, _args):
         return
 
     def changed(kinds):
-        names = git(["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only",
-                     "--diff-filter=" + kinds, before, now], top) or ""
-        return [name for name in names.splitlines() if is_test(os.path.dirname(directory), name)]
+        names = tree_git(["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only",
+                          "--diff-filter=" + kinds, before, now], top) or ""
+        # Before and after together: removing the import does not make a test production code.
+        # The snapshot kept its file contents; the current ones are read from the disk.
+        return [name for name in names.splitlines()
+                if is_test(os.path.dirname(directory), name, "\n".join(
+                    (tree_git(["show", "%s:%s" % (before, name)], top) or "", source_text(top, name)))
+                    if name.endswith(SIGNAL_SUFFIXES) else None)]
 
     edited, added = changed("MDT"), changed("A")
     if edited or added:
         message = "ios-dev: the implementer changed tests: " + ", ".join(edited + added)
+        note_step(directory, "test guard", "tests changed")
         if not event.get("stop_hook_active"):
             message += (". Undo your own change there, from %s; if you or a command you ran did "
                         "not make it, leave the file and report it:\n" % top)
             if edited:
-                message += "  git restore --source=%s -- %s\n" % (
-                    before, " ".join(shlex.quote(name) for name in edited))
+                # The snapshot's objects are in the tree store, never in .git (tree_fingerprint).
+                message += "  GIT_ALTERNATE_OBJECT_DIRECTORIES=%s git restore --source=%s -- %s\n" % (
+                    shlex.quote(TREE_STORES.get(top) or ""), before,
+                    " ".join(shlex.quote(name) for name in edited))
             if added:
                 message += "  delete the new files: %s\n" % ", ".join(added)
-            sys.stderr.write(message + "Then make your code pass the tests as they were, or report "
-                             "the test that looks wrong.\n")
-            sys.exit(2)
+            block(message + "Then make your code pass the tests as they were, or report the "
+                  "test that looks wrong.")
         print(json.dumps({"systemMessage": message + " and did not undo it."}))
     os.remove(note)
 
@@ -781,7 +2070,7 @@ def command_metrics(cwd, args):
 COMMANDS = {"start": command_start, "gate": command_gate, "stop": command_stop,
             "end": command_end, "status": command_status, "stop-hook": command_stop_hook,
             "metrics": command_metrics, "count": command_count,
-            "test-guard": command_test_guard}
+            "test-guard": command_test_guard, "agent-time": command_agent_time}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:

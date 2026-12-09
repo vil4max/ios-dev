@@ -1,5 +1,5 @@
 {
-  "description": "Tells Claude the project's output folder at session start (plans, logs and review files go there, never in the project). Lints each Swift file Claude writes or edits with the project's own swift-format and SwiftLint configs and baseline, in a project attached to ios-verify; a violation goes back to Claude at once, and a missing SwiftLint is named to the owner with its install. At the end of a turn in an iOS project where Swift changed since the last green gate, runs the gate itself and blocks while it is red (three blocks in a row, then the turn ends with \"gate red: not done\" for the owner); during an /ios-dev:implement run also requires its feature records. Keeps the ios-dev:implementer subagent off the tests: refuses its edit of a test file, and the end of its work while a test differs from when it started. A no-op everywhere else.",
+  "description": "SessionStart names the project's output folder. PostToolUse lints each Swift file Claude edits with the project's SwiftLint and swift-format configs and returns violations at once. PreToolUse, SubagentStart and SubagentStop keep the implementer subagent from changing tests. Stop runs the ios-verify gate when Swift that Claude edited (any Swift during an /ios-dev:implement run) differs from the last green gate, and blocks until it is green, at most three times in a row. During an implement run they also record the run's log. They do nothing outside an iOS project.",
   "hooks": {
     "SessionStart": [
       {
@@ -34,6 +34,16 @@
             "timeout": 60
           }
         ]
+      },
+      {
+        "matcher": "^ios-dev:",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/sdd-run\" agent-time",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SubagentStop": [
@@ -44,6 +54,16 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/sdd-run\" test-guard",
             "timeout": 60
+          }
+        ]
+      },
+      {
+        "matcher": "^ios-dev:",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/sdd-run\" agent-time",
+            "timeout": 10
           }
         ]
       }

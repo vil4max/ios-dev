@@ -1,6 +1,6 @@
 ---
 name: code-explainer
-description: "Read-only walkthrough of a change or a code area for the owner's reading gate: the files in reading order, each acceptance criterion's path through the code with file:line, the decisions and where they sit, what to read in full, and an architecture map of the modules and couplings the feature uses. Use after implement's review for a high-risk change, or whenever the owner asks how something works. Not a review: it judges nothing."
+description: "Explains a change or a code area for a person to read: the files in reading order, each acceptance criterion's path through the code with file:line, the key decisions, and a map of the modules involved. Read-only; judges nothing. Use after the review of a high-risk change, or when asked how something works."
 tools: Read, Grep, Glob
 model: opus
 effort: high

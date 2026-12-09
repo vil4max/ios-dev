@@ -1,6 +1,6 @@
 ---
 name: ios-release
-description: App Store and TestFlight release process — versioning, signing, Fastlane, upload, review. Use when preparing a release, bumping MARKETING_VERSION / build, or shipping to TestFlight or the App Store.
+description: "Ships an iOS app to TestFlight or the App Store: version and build numbers, signing, Fastlane, upload and App Review. Use when preparing a release, bumping MARKETING_VERSION or the build number, or uploading a build."
 disable-model-invocation: true
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: trace
-description: Check the requirement trace of a project, in any stack - every approved requirement id is cited by at least one test, and no test cites an id that is unknown or retired - and tell how to wire the same check into the project's own CI. Use before review or release, when the owner asks whether every requirement has a test, or to set the check up in a project that uses requirement ids.
+description: "Checks that every approved requirement id is cited by at least one test and that no test cites an unknown or retired id, and shows how to run the same check in the project's CI. Use before review or release, or when asked whether every requirement has a test."
 argument-hint: "[specs folder or requirements file]"
 ---
 

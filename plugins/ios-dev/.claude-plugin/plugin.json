@@ -1,7 +1,7 @@
 {
   "name": "ios-dev",
-  "version": "0.11.2",
-  "description": "Spec-driven iOS development for Claude Code: a plan on Opus with discriminating test cases and the owner's approval, tests written first by a separate agent, each task group implemented by a subagent on the model its plan mark names, the ios-verify gate (project checks, lint of the changed files with the project's own configs, build and tests under a watchdog) run by a Stop hook that blocks done on a red gate, an independent Opus reviewer, per-task feedback, and the App Store and TestFlight release steps. Writes only to one output folder outside the project.",
+  "version": "0.11.3",
+  "description": "AI SDLC for iOS features: Claude takes a feature from an approved plan to tested, reviewed code. Skills drive the steps (plan, test-first implementation, review); subagents write the tests, the code and the review; hooks lint every edit and keep Claude from finishing until the ios-verify gate (build, tests, project checks) is green.",
   "author": {
     "name": "ios-dev-plugin maintainers"
   },

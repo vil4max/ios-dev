@@ -1,6 +1,6 @@
 ---
 name: test-author
-description: "Writes a task group's failing tests from the spec's acceptance criteria and the plan's discriminating cases, before any production code: the tests, signature-only stubs so they compile, and the red run. Later, on the same tests, runs the mutant gate against the green code and writes the test a review finding needs. Never writes production behaviour. Use from the implement skill, once per group with a test task, and again for mutants and review repairs."
+description: "Writes a task group's failing tests from the acceptance criteria before any production code, with compile-only stubs and the red run; later runs the mutant check and writes the tests that review findings need. Never writes production behaviour. Use from the implement skill."
 tools: Read, Grep, Glob, Edit, Write, Bash
 skills:
   - ios-dev:testing
@@ -54,7 +54,8 @@ The group is green and committed, and the tree was clean when you started. Run t
 testing skill's deliberate-mutant gate on the production code the group added:
 apply each mutant, run the group's tests, restore the file from git
 (`git restore <file>`), and check that `git diff` shows no production file before
-the next mutant. A surviving mutant means sharpening your own test, never the
+the next mutant. Keep each mutant's test log in `<output>/verify/mutants-g<N>/` (N is
+the group number). A surviving mutant means sharpening your own test, never the
 production code. If the tree was not clean when you started, stop and say so.
 
 ## Mode `repair`

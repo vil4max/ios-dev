@@ -1,6 +1,6 @@
 ---
 name: plan
-description: Plan the implementation of a task in Claude Code's plan mode, get the owner's approval and save the approved plan, with its task checklist, as <output>/specs/<feature>/plan.md in the project's output folder. Use when asked to plan, build, add or change a feature, or a bug fix or task that spans several files, before any code, even when the request does not name this skill; not for a one-file fix.
+description: "Plans an iOS feature before any code: researches the codebase, writes the spec and a plan of task groups with their tests, has plan-critic check it and the person approve it, and saves it for implement. Use when asked to build, add or change a feature, or for a fix that spans several files, even when the request does not name this skill; not for a one-file fix."
 argument-hint: "[feature folder under <output>/specs/, or the task text]"
 model: opus
 effort: high
@@ -18,6 +18,11 @@ Opus at high effort; when Claude starts it on its own, the session keeps its mod
 The gate is the project's gate command: the one its CLAUDE.md or AGENTS.md names
 (the iOS section below names the iOS one).
 
+This skill plans without a shell, but implement needs a shell (the gate, red and green
+test runs, commits). Say so in your first message when the session has none. You run the
+baseline gate yourself; this skill never asks the person to run the baseline gate by
+hand.
+
 ## Steps
 
 1. Read `<output>/specs/<feature>/spec.md` (the argument names the folder; with several open
@@ -29,24 +34,21 @@ The gate is the project's gate command: the one its CLAUDE.md or AGENTS.md names
    spec keeps a **Request** section: the ticket's or the owner's original words,
    quoted unchanged, so the reviewer can check the criteria against what was asked,
    and a **Non-functional requirements** section (below).
-   Before plan mode, note `git rev-parse HEAD` as the baseline commit and run the
+   Never pass `model` to `ios-dev:plan-critic`, `ios-dev:test-author` or `ios-dev:code-reviewer`: their frontmatter sets it. Before plan mode, note
+   `git rev-parse HEAD` as the baseline commit, run `ios-verify checks` and
+   `ios-verify hook-check` (every project check at once; whether the pre-commit hook
+   passes unstaged) and report every problem with its conf line, then run the
    project's gate on the untouched tree (in the background, as the implement skill
-   says), and keep its log as `<output>/verify/baseline.log`. The baseline is yours
-   to run, never the person's: with no shell tool, write the spec and the plan,
-   record the Baseline as `not run (no shell)`, and say in one line that implement
-   needs a shell (the gate, red and green test runs, commits).
+   says), and keep its log as `<output>/verify/baseline.log`. The baseline is yours to run, never the person's: with no
+   shell tool, write the spec and the plan and record the Baseline as `not run (no shell)`. When the baseline
+   fails and only project checks fail, show the person the conf lines the output
+   names (`device_family=`, `check_localization=false`, `development_language=`) to
+   choose from; never write a key that relaxes a check without his yes. A setup
+   error (exit 78) is his to fix: show its reason and conf line.
 
-   **Rework**: when `implement` hands the task back with `<output>/specs/<feature>/rework.md`
-   (its trigger, the evidence, the commits so far), this is a revision, not a new
-   plan. Read `rework.md` first, then revise the existing spec and `plan.md`.
-   The rework keeps the first round's Base, `<output>/verify/baseline.log` and
-   `<output>/verify/baseline-failures.txt` untouched (the tree is no longer untouched,
-   and a new baseline would count the first round's failures as pre-existing), and
-   writes `Rework: 1 (<date>, <trigger>)` at the top of `plan.md`. Say in the plan what
-   the first round got wrong and what changes; a group the revision drops gets a task
-   that removes its code. New groups are numbered after the first round's last
-   group, and every first-round test the revision changes (a corrected expected
-   value) is named by a test task of the revision, so the test author may change it. Then steps 2 to 7 as for any plan, the critic included.
+   **Rework**: when `implement` hands the task back with `<output>/specs/<feature>/rework.md`,
+   this is a revision, not a new plan: read `${CLAUDE_PLUGIN_ROOT}/skills/plan/references/rework.md`
+   and follow it, then steps 2 to 7 as for any plan, the critic included.
 2. Call `EnterPlanMode`. If plan mode does not become active, ask the owner to switch
    to it (Shift+Tab) and continue once it is on.
 3. Read the project's product description first: the one file its AGENTS.md names as
@@ -86,16 +88,18 @@ The gate is the project's gate command: the one its CLAUDE.md or AGENTS.md names
      its source (a spec line, the ticket, an owner decision, existing code) and its
      id in the product description when it has one. Ask the owner, before plan
      mode, only about rules with no source; never fill one in.
-   - **Product description**: when the project has none, propose once a first task
-     that creates `docs/product.md` from what the research found and points the
-     project's AGENTS.md to it as a new agent's entry point. It lands only if the
-     owner approves the plan with it; never create it silently.
+   - **Product description**: when the project has none, read
+     `${CLAUDE_PLUGIN_ROOT}/skills/plan/references/weakening-and-product.md`; never create
+     it silently.
    - **Requirements layer**, one line at the top of the plan:
      `Requirements layer: <path>` (a file or folder). `implement` folds the
      feature's criteria into it, and `sdd-run end` refuses while it is unchanged
      since Base. With no layer, propose once a task that creates one (requirement
      ids, each with its source, the current behaviour only); if the owner declines,
-     write `Requirements layer: none (owner declined, <date>)`.
+     write `Requirements layer: none (owner declined, <date>)` and, with his yes, a
+     task that adds `requirements_layer=none` to `ios-verify.conf`. When the conf
+     already says `requirements_layer=none`, write the `none` line and never propose
+     a layer again.
    - **Acceptance criteria and blast radius**, at the start of the plan: the
      acceptance criteria of the spec, and the blast radius: the modules, files and
      stored formats or contracts the change may touch, and what it must not touch.
@@ -120,12 +124,8 @@ The gate is the project's gate command: the one its CLAUDE.md or AGENTS.md names
      the options.
    - **Files and types**: new and changed, and where each piece of domain logic
      lives (a shared module, not one entry point, when a second target needs the
-     same rule). No duplicates: before a new type, function or rule, search for one
-     that does the same (name the search terms); logic that already exists is
-     reused, or, when the new code needs a variant of it, extracted into one shared
-     core that both call, named here with its file. A copy of existing logic (the
-     same formula, mapping or validation, or about five or more lines that differ
-     only in names) is never planned.
+     same rule). No duplicates: search for existing logic first (name the terms); reuse it,
+     or extract one shared core both call, named here with its file; never plan a copy.
    - **Tests**: a table, one row per acceptance criterion: the test that proves it
      and its **discriminating cases**, the inputs that separate a correct build
      from a plausible wrong one (a fallback path, a newer result that must win, a
@@ -165,14 +165,9 @@ The gate is the project's gate command: the one its CLAUDE.md or AGENTS.md names
      same change, and nothing keeps it reachable (an else branch to the old path, a
      flag, a retry through it).
 
-     A **weakening step** (it removes or moves a check, adds a compatibility
-     default or fallback, changes error handling, or changes how cached or stored
-     data is read) is ordered verification-first:
-     the discriminating test first, then the code change with the old guard still on, then the boundary switch
-     (the guard removed or relaxed), each its own task. Add the discriminating
-     test when the plan-critic's audit says `none`. A guard the plan keeps gets a
-     comment above it stating Rule + Reason + Accepted cost, so a later change does
-     not simplify it away.
+     A **weakening step** (it removes or moves a check, adds a default or fallback,
+     changes error handling or how stored data is read) is ordered verification-first:
+     read `${CLAUDE_PLUGIN_ROOT}/skills/plan/references/weakening-and-product.md`.
 
      Each group is written so that a smaller model can implement it from the
      group alone, and carries four lines under its heading:
@@ -222,7 +217,12 @@ The gate is the project's gate command: the one its CLAUDE.md or AGENTS.md names
 7. After approval write the approved text to `<output>/specs/<feature>/plan.md`. Under each
    item of **Points to decide** add one line with the owner's answer as he gave it:
    `- Decision: accepted`, `- Decision: declined`, or `- Decision: not answered` only
-   when he skipped the point; never guess. Next stage: `/ios-dev:implement`.
+   when he skipped the point; never guess. One unambiguous yes to the plan as shown (the
+   approval dialog, or a plain "yes") settles every point shown with your recommendation:
+   write `- Decision: accepted with the whole plan` (or `declined with the whole plan`
+   when the recommendation was to decline). A point he did not see, or with no
+   recommendation stays `- Decision: not answered`. A mixed or unclear answer is asked
+   again, point by point. Next stage: `/ios-dev:implement`.
 
 ## iOS
 

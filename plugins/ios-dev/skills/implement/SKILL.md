@@ -1,6 +1,6 @@
 ---
 name: implement
-description: Implement the groups of the approved plan (<output>/specs/<feature>/plan.md) test first, run the project's gate command, repair failures, then review the whole change once with the ios-dev:code-reviewer agent and repair its findings. Use after plan, for feature-size work; not for a small bug fix or a one-file ticket.
+description: "Implements an approved plan test first: for each task group, test-author writes failing tests and implementer makes them pass; then runs the full ios-verify gate, has code-reviewer review the whole change once and repairs its findings. Use after plan, for feature-size work; not for a small bug fix or a one-file ticket."
 argument-hint: "[feature folder under <output>/specs/]"
 ---
 
@@ -13,7 +13,9 @@ and git. Never push, tag or merge.
 
 A Stop hook holds the run to the gate: from `sdd-run start` until `sdd-run end` or
 `sdd-run stop`, the turn cannot end unless the last full gate run through
-`sdd-run gate` exited 0 and no project file changed since. `sdd-run` is on
+`sdd-run gate` exited 0 and no project file changed since (a setup error, exit 78, lets the
+turn end, but not the run). Outside a run the hook gates only the Swift files Claude
+wrote or edited in the session, so a run is what holds shell-made changes to the gate. `sdd-run` is on
 the Bash tool's PATH while the plugin is enabled.
 
 Implement needs a shell tool: the gate, the red and green test runs and the commits
@@ -43,14 +45,23 @@ background after 2 minutes by default. So:
    (`Rework: 1` in `plan.md`) keeps the first round's Base: it writes no new `Base:`
    line and takes no new baseline (step 2), so the first round's failures can never
    count as pre-existing.
-2. Baseline: reuse `<output>/verify/baseline.log` when the plan's baseline was taken at
+2. Early preflight, before any build: run `ios-verify checks` (every project check at
+   once) and `ios-verify hook-check` (whether the project's pre-commit hook passes with
+   nothing staged; its checks on staged files are not exercised, so a commit can still fail) and report every problem together with its conf line or its cause; a
+   hook that fails or changes files is the person's to hear about now, not after two
+   failed commits. Never pass `model` to `ios-dev:plan-critic`, `ios-dev:test-author` or
+   `ios-dev:code-reviewer` (their own frontmatter sets it); only the implementer takes one.
+   Then the baseline: reuse `<output>/verify/baseline.log` when the plan's baseline was taken at
    `Base`; otherwise run the full gate on the untouched tree and keep its log as
    `<output>/verify/baseline.log` (run it directly, not through `sdd-run gate`). If tests fail there, write their ids to
    `<output>/verify/baseline-failures.txt` (the owner saw them at the plan gate),
    continue, and never edit, skip or repair them: a later gate whose only failures
    are those ids counts as green for this task. If the baseline fails before its
    tests run (build or project checks), stop and report: never repair code the task
-   did not touch.
+   did not touch. When only project checks fail, show the person the conf lines the
+   output names (`device_family=`, `check_localization=false`, `development_language=`)
+   to choose from, and wait: never write a key that relaxes a check without his yes.
+   A setup error (exit 78) is his to fix: show its reason and conf line.
 
 ## Per group
 
@@ -127,6 +138,16 @@ capture, then copy the log to `<output>/review/authored-edits.diff`.
    tests where a mutant survives. Check that `git diff` shows no production file,
    snapshot what it marked `test`, and commit its test changes on their own.
 
+## Project hooks
+
+A commit hook of the project (pre-commit) that fails is the project's own gate on commits:
+never `--no-verify`, never a `core.hooksPath` change, never a hook edited or disabled to
+get a commit through. Fix the cause when it is within the plan's blast radius (for
+example run the build step its tools need), else ask the person and wait. A hook that
+fails for an environment reason (its own tools failed to build, a dependency fetch
+failed) gets one run again, unchanged, before you ask: retry the same hook once; still
+failing, report the cause and wait, never bypass it.
+
 ## Escalation triggers
 
 Stop and ask the owner (`sdd-run stop "<trigger>: <evidence>"`, then a report that
@@ -147,34 +168,14 @@ it:
 
 ## Rework
 
-A failed implementation goes back to the plan once, instead of ending in a report.
-Triggers:
-
-- the gate is still red after its three repairs (failures beyond
-  `baseline-failures.txt`);
-- after the second repair round, a `high` or `medium` finding is still open whose
-  item is an acceptance criterion, the spec's Request, the reviewer's Method 1, the requirements layer, E1, E6 or E8
-  (the spec deviations); other open findings go to the owner in the report.
-
-On a trigger: run `sdd-run stop "rework: <trigger>: <evidence>"`, commit what is
-done, and write `<output>/specs/<feature>/rework.md`: the trigger, the evidence (the failing
-lines or the findings verbatim), what the plan got wrong as far as the evidence
-shows, and the commits so far. Then hand the task back to `/ios-dev:plan`,
-which revises the spec and `plan.md` with `Rework: 1` at its top, runs the critic on
-the revision and gets the owner's approval. Then this skill starts again: a new
-`sdd-run start`, a fresh repair and review budget, and it keeps the first round's
-Base, baseline log and baseline failures (the first section says how). The first
-round's commits stay; the revised plan removes what it drops with its own task. Its
-new groups are numbered after the first round's last group, so no red log is
-overwritten. A first-round test the revision changes (a corrected expected value)
-is changed by the test author, from a task of the revised plan that names it: never
-by you. The authored-test record carries on, so that change is the test author's,
-not an edit.
-
-There is at most one rework round per feature: when `plan.md` already carries
-`Rework: 1`, a trigger ends the task with
-`sdd-run stop "<trigger> after rework: <evidence>"` and a report of the evidence. An escalation trigger above still stops
-and asks the owner, rework or not.
+A failed implementation goes back to the plan once. Triggers: the gate is still red after
+its three repairs (failures beyond `baseline-failures.txt`); or, after the second repair
+round, a `high` or `medium` finding is still open whose item is an acceptance criterion, the
+spec's Request, the reviewer's Method 1, the requirements layer, E1, E6 or E8 (the spec
+deviations). On a trigger, and only then, read
+`${CLAUDE_PLUGIN_ROOT}/skills/implement/references/rework.md` and follow it; it ends the run
+with `sdd-run stop "rework: ..."` and writes `<output>/specs/<feature>/rework.md`.
+At most one rework round per feature.
 
 ## After the last group
 
@@ -222,11 +223,7 @@ while the layer is unchanged since Base, unless the plan says `none`.
 4. **Review, once.** Run the `ios-dev:code-reviewer` subagent (that exact
    name: other plugins have a `code-reviewer` too) and wait for its result before
    doing anything else. Every later full gate (repair rounds) also runs through
-   `sdd-run gate`. Give it: the repository path, the `<output>` path, `<output>/specs/<feature>/spec.md` and
-   `plan.md`, `<output>/review/change.diff`, `<output>/review/test-edits.txt`,
-   `<output>/review/authored-edits.diff` with `<output>/specs/<feature>/test-edits.md`, the last
-   gate log, the `red-g*.log` files, and `<output>/verify/baseline-failures.txt` and
-   `<output>/review/runtime/` when they exist. Note the commit it reviewed:
+   `sdd-run gate`. Give it every path its own `Input` section lists (it holds the list). Note the commit it reviewed:
    `git rev-parse HEAD`. For a change with `<output>/specs/<feature>/` this reviewer is the
    review that gates it; the built-in `/code-review` sees only the diff, suits
    only a small change without a spec, and never replaces it.
@@ -259,30 +256,11 @@ while the layer is unchanged since Base, unless the plan says `none`.
    `## What happened` (gate failures, review findings, escalations, in a few lines)
    and `## Proposals`.
 
-   `## Inputs` names each source, its window and what it held; a source that cannot
-   be read is `not available: <reason>` (no PR, no `gh`, offline, nothing kept),
-   one that holds nothing is `none in the window: <window>`, never filled in:
-   - **Human review.** This feature's PR has no human review yet, so read the PRs
-     merged since the previous retro: the window starts at the date of the newest
-     other `<output>/specs/*/retro.md` (its modification date), or with none at 30
-     days before Base's commit date. List them with
-     `gh pr list --state merged --limit 1000 --search "merged:>=<date>"`; per PR
-     read, each with `gh api --paginate`,
-     `repos/{owner}/{repo}/pulls/<n>/comments` (inline review comments),
-     `repos/{owner}/{repo}/pulls/<n>/reviews` (review bodies) and
-     `repos/{owner}/{repo}/issues/<n>/comments` (conversation), leaving out
-     bots. Record the PR numbers.
-   - **Session transcripts.** Claude Code keeps each session as JSONL in
-     `~/.claude/projects/<project>/` (under `$CLAUDE_CONFIG_DIR/projects/` when
-     `CLAUDE_CONFIG_DIR` is set), where `<project>` is the working directory's path
-     with every non-alphanumeric character replaced by `-`, so each worktree has its
-     own folder, and deletes them after 30 days by default (`cleanupPeriodDays`).
-     The format is internal and changes between versions: search the files changed
-     since Base with `grep` for the owner's corrections and refused or rejected
-     steps, and never parse them as a contract. Quote at most one line per hit and
-     never a secret.
+   `## Inputs`: `none requested` by default. Only when the person asks the retro to draw on
+   PR review history or session transcripts, read
+   `${CLAUDE_PLUGIN_ROOT}/skills/implement/references/retro-inputs.md` and follow it.
 
-   `## Proposals`: 1 to 3 rule changes, each `- R-<n> <the change>`, where it goes
+   `## Proposals`: 0 to 3 rule changes, each `- R-<n> <the change>`, where it goes
    (the skill, agent, check or project file) and the evidence (this feature, the
    review comments, the transcript hits). When several comments or hits share a
    cause, the proposal names that root cause (no written standard, docs or code
@@ -291,6 +269,7 @@ while the layer is unchanged since Base, unless the plan says `none`.
    script) is proposed as that check, starting from a baseline of the existing
    violations so that only new ones fail. The owner decides each; add
    `- Decision: accepted` or `declined` under it only from his answer.
+   With nothing worth proposing write `- None: <why>`: an empty section is missing.
    Never apply a proposal yourself.
 
 9. **Architecture map and walkthrough**. The map is only for a large change: one
@@ -303,9 +282,17 @@ while the layer is unchanged since Base, unless the plan says `none`.
    and, for `high` risk, the whole answer as `<output>/review/walkthrough.md`. Copy the
    reviewer's `Coupling shifts:` into the report for the owner either way.
 
+`sdd-run end` needs a full gate that exited 0 on the current tree; when it refuses, run the
+command it names. A commit, or a file written under `<output>`, leaves the gate valid.
 `sdd-run end` and the Stop hook (once the gate passed) refuse while
-`decisions.md`, a retro with 1 to 3 proposals or the requirements fold is missing;
-`sdd-run stop` still ends a run that failed.
+`decisions.md`, a retro with 0 to 3 proposals or the requirements fold is missing.
+`sdd-run end` also refuses while the last full gate ran fewer tests, more skipped tests or
+fewer test bundles than the baseline (`ios-verify` records the counts; the verdict is "tests
+missing: not done") and `decisions.md` has no line `Test count: <baseline> -> <final>: <why>`
+(the diff removed or moved those tests: say which; or the person confirmed the smaller
+suite); the Stop hook only tells the person that verdict, once per tree, and does not block.
+With no baseline count, or one read from the log, the report says "test count not compared";
+`sdd-run stop` still ends a run that failed, and `sdd-run end` after it changes nothing.
 
 ## Escaped defects
 
@@ -335,7 +322,7 @@ and its exit code; the review rounds, verdicts and open findings, with "review
 model: requested opus, actual not verified" unless the reviewer stated it; the
 lows; anything you could not run, as `not run: <reason>`. The owner's remaining
 gate is reading the code and checking the logic against the task. Run `sdd-run end`
-just before you send the report. `sdd-run end` and `sdd-run stop` add the run's
+just before you send the report, unless the run was stopped. `sdd-run end` and `sdd-run stop` add the run's
 dated entry at the top of `<output>/feedback.md` (guard events and each group's
 `Ran:` marks, counts only, no code, names or paths); end the report with its path.
 
@@ -360,8 +347,10 @@ With the `ios-dev` plugin enabled and the project attached to it (an
   there, exit 2). Exit 124 is a timeout.
 - The focused run is `ios-verify --only-testing <Target/Type/test>` (Swift Testing:
   the name with `()`). Only a run whose `tests` stage ran and failed is a red run;
-  keep it with `cp <output>/verify/tests.log <output>/verify/red-g<N>.log`. The gate log
-  for the reviewer is `<output>/verify/tests.log`.
+  keep it with `cp <output>/verify/focused.log <output>/verify/red-g<N>.log` (a focused
+  run writes its own log and bundle, never over the full gate's). The gate log for the
+  reviewer is `<output>/verify/tests.log`. Every test run also leaves its counts in
+  `<output>/verify/runs/<n>-<kind>/run.json`.
 - Test files: `git diff --diff-filter=MDR --name-status <Base> -- '*Tests*'`.
 - Runtime evidence, when the change touches a view, Info.plist, an entitlement, a
   widget or a permission request: `ios-verify --ui` once when the project has a
@@ -375,6 +364,9 @@ With the `ios-dev` plugin enabled and the project attached to it (an
   `xcrun simctl spawn <udid> log show --last 10m --predicate 'subsystem == "<bundle id>"' > <output>/review/runtime/app.log`.
   Driving the app through Xcode's MCP tools follows the simulator guide in the
   `ios-dev` README.
+- An extra `xcodebuild` run of your own (another scheme) passes
+  `-derivedDataPath "$(ios-verify output-dir)/verify/DerivedData"`, the folder
+  `ios-verify cleanup` removes; never a path of your own.
 - When the task ends (after the report, or after `sdd-run stop`), run
   `ios-verify cleanup`: it deletes this worktree's simulators, DerivedData
   and result bundles; the logs and snapshots in `<output>/verify/` stay. A
